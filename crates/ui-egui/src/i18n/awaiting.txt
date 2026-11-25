@@ -149,3 +149,5 @@ Ghidra {version}: {path}, from {source}.
 Some searches didn't finish, so something may be missing: {searches}.
 coding agents other than OpenCode
 the server at {address}
+Set up the Rust toolchain
+rustup is on this computer. Run `rustup default stable` in a terminal.
