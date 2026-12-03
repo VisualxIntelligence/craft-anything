@@ -19,6 +19,8 @@ fn record(ws: &Workspace, name: &str, bytes: &[u8]) -> PathBuf {
 }
 
 fn rejected(ws: &Workspace, name: &str) {
+    // The messages show the path the system's way (`states\states.json` on Windows).
+    let name = &name.replace('/', std::path::MAIN_SEPARATOR_STR);
     let note = brief(ws);
     assert!(note.contains("can't read the website study") && note.contains(name), "the builder must see the unreadable inventory: {note}");
     assert!(note.contains("Keep the recorded files"), "the builder must know how to recover without discarding the study: {note}");
