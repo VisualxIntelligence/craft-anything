@@ -499,7 +499,7 @@ fn effective_uid() -> Option<u32> {
     ids.split_whitespace().nth(1)?.parse().ok()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn effective_uid() -> Option<u32> {
     None
 }
