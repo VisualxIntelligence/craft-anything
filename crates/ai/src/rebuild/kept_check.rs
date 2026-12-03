@@ -54,24 +54,8 @@ impl Worker {
         // Sync settings written on disk (e.g. by the builder's MCP process) before computing the
         // reuse key so the key and the checks read the same build settings and plugins.
         self.engine.reload_settings_if_changed();
-        let extra = {
-            let session = self.engine.session();
-            let build = &session.settings.build;
-            // The folder too: a copy of the project has none of the build outputs the round checked.
-            let mut extra = vec![
-                ws.root.display().to_string(),
-                kind.id().to_string(),
-                ws.manifest.stack.clone(),
-                format!("clean_room={}", session.clean_room()),
-                format!("website_language={:?}", ws.manifest.website_language),
-                format!("a11y_floor={:?}", build.a11y_floor),
-                format!("web_widths={:?}", build.widths()),
-                format!("picture_good_enough={:?}", build.picture_good_enough),
-            ];
-            extra.extend(plugin_ids(&session, kind));
-            extra
-        };
-        let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+        let key_parts = self.check_key_parts(ws, kind);
+        let extra: Vec<&str> = key_parts.iter().map(String::as_str).collect();
         let mut kept = self.kept_checks.lock().unwrap_or_else(PoisonError::into_inner);
         let before = ws.check_fingerprint(&mut kept.files, &extra, &self.stop).ok();
         if let (Some(now), Some((key, results))) = (&before, &kept.kept)
@@ -88,11 +72,33 @@ impl Worker {
         // Checks take minutes; the lock isn't held while they run.
         drop(kept);
         let results = run(ws)?;
+        // The round reloads settings saved meanwhile and checks with those: keep it only under the
+        // settings it ran with, so a later switch back to the earlier ones can't reuse it.
+        let same_settings = self.check_key_parts(ws, kind) == key_parts;
         let mut kept = self.kept_checks.lock().unwrap_or_else(PoisonError::into_inner);
         // Taken after the round: a build writes files of its own that the next scan sees too.
-        let after = if all_worked(&results) { ws.check_fingerprint(&mut kept.files, &extra, &self.stop).ok() } else { None };
+        let after = if same_settings && all_worked(&results) { ws.check_fingerprint(&mut kept.files, &extra, &self.stop).ok() } else { None };
         kept.kept = after.map(|key| (key, results.clone()));
         Ok(results)
+    }
+
+    /// What besides app/ a kept round depends on, from the session's current settings.
+    fn check_key_parts(&self, ws: &Workspace, kind: &dyn TargetKind) -> Vec<String> {
+        let session = self.engine.session();
+        let build = &session.settings.build;
+        // The folder too: a copy of the project has none of the build outputs the round checked.
+        let mut parts = vec![
+            ws.root.display().to_string(),
+            kind.id().to_string(),
+            ws.manifest.stack.clone(),
+            format!("clean_room={}", session.clean_room()),
+            format!("website_language={:?}", ws.manifest.website_language),
+            format!("a11y_floor={:?}", build.a11y_floor),
+            format!("web_widths={:?}", build.widths()),
+            format!("picture_good_enough={:?}", build.picture_good_enough),
+        ];
+        parts.extend(plugin_ids(&session, kind));
+        parts
     }
 }
 
@@ -148,5 +154,59 @@ mod tests {
         assert_eq!(after[0].note, "a11y_floor=true");
         check(4);
         assert_eq!(calls.get(), 2, "the new passing round stands while settings stay unchanged");
+    }
+
+    #[test]
+    fn settings_saved_during_a_check_keep_its_round_from_standing_for_the_earlier_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "Site", "Rebuild this website", TargetRef::None).unwrap();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(ws.app_dir().join("index.html"), "<!doctype html><html><body>Hi</body></html>").unwrap();
+
+        let cfg = tempfile::tempdir().unwrap();
+        let mut s = Session::isolated(cfg.path());
+        s.settings.build.a11y_floor = true;
+        s.settings.save_to(&s.settings_path()).unwrap();
+        s.refresh_settings_stamp();
+        let app = Engine::shared(s, Vec::new());
+        let run = app.for_a_run(|| Session::isolated(cfg.path()));
+
+        let mut worker = crate::rebuild::tests::check_worker(&ws, false);
+        worker.engine = run;
+        let website = kinds::website::WebsiteKind;
+        let set_floor = |value: bool| {
+            let mut mcp_session = Session::isolated(cfg.path());
+            mcp_session.settings = Settings::load_from(&mcp_session.settings_path());
+            mcp_session.refresh_settings_stamp();
+            Engine::new(mcp_session)
+                .call("settings_set", serde_json::json!({"key": "build.a11y_floor", "value": value}), CallOptions::new(Caller::Mcp))
+                .unwrap();
+        };
+
+        let calls = Cell::new(0);
+        let check = |round, save_during: Option<bool>| {
+            worker
+                .checks_unless_unchanged(&ws, &website, round, |_| {
+                    calls.set(calls.get() + 1);
+                    if let Some(value) = save_during {
+                        // The builder saves a setting while the round is starting; the round reloads it.
+                        set_floor(value);
+                        worker.engine.reload_settings_if_changed();
+                    }
+                    let floor = worker.engine.session().settings.build.a11y_floor;
+                    Ok(vec![CheckResult::new(CheckResult::WEB_VISUAL, round, true, format!("a11y_floor={floor}"))])
+                })
+                .unwrap()
+        };
+
+        assert_eq!(check(1, Some(false))[0].note, "a11y_floor=false");
+        assert_eq!(calls.get(), 1);
+
+        // The floor goes back on with app files unchanged: the round ran without it, so it can't stand.
+        set_floor(true);
+        assert_eq!(check(2, None)[0].note, "a11y_floor=true");
+        assert_eq!(calls.get(), 2, "a round that ran with other settings than its key must not be kept");
+        check(3, None);
+        assert_eq!(calls.get(), 2, "a round run with unchanged settings still stands");
     }
 }
