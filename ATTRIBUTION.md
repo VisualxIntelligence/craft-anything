@@ -83,7 +83,7 @@ Git's `check-ignore` command; no Git implementation is included.
 ## Keyed-archive ownership regression inputs
 
 The new ownership and duplicate-field inputs in
-`crates/formats/tests/keyed_archive_pages.rs` and caller comparison in
+`crates/formats/tests/it/keyed_archive_pages.rs` and caller comparison in
 `crates/engine/tests/keyed_archive_pagination.rs` are original test work by Afloat16,
 under MIT OR Apache-2.0. The inputs are generated with the repository testkit; the
 caller comparison reuses its existing keyed-archive example unchanged. No

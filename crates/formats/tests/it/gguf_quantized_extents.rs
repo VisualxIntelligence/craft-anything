@@ -122,7 +122,7 @@ struct FixtureInputs {
 }
 
 fn official_corpus() -> OfficialCorpus {
-    serde_json::from_str(include_str!("fixtures/gguf_current/fixtures.json")).unwrap()
+    serde_json::from_str(include_str!("../fixtures/gguf_current/fixtures.json")).unwrap()
 }
 
 fn fixture_bytes(fixture: &OfficialFixture) -> Vec<u8> {

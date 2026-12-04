@@ -10,8 +10,8 @@ const ESM_SOURCE: &[u8] = b"import { strictEqual } from 'node:assert'; strictEqu
 
 fn native(mode: &str) -> Vec<u8> {
     let hex = match mode {
-        "commonjs" => include_str!("fixtures/node_sea/v25_7_commonjs.hex"),
-        "module" => include_str!("fixtures/node_sea/v25_7_module.hex"),
+        "commonjs" => include_str!("../fixtures/node_sea/v25_7_commonjs.hex"),
+        "module" => include_str!("../fixtures/node_sea/v25_7_module.hex"),
         _ => panic!("unknown fixture"),
     };
     let hex = hex.trim();
