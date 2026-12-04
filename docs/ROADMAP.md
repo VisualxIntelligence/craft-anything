@@ -4442,6 +4442,8 @@ Owner: open · Status: in progress
 
 - [x] Directory nodes in Electron ASAR archives now carry the header's optional `unpacked` flag instead of always `false`, so an `asar pack --unpack-dir nat` header with `{"files":{"nat":{"unpacked":true,"files":{...}}}}` yields `AsarEntry { path: "nat", kind: Directory, unpacked: true }`.
       — claimed: Chr0mium24, branch bugfix/r3.12-directory-nodes-marked-unpacked-true-every-as
+- [x] A `.bz2` written as concatenated streams (pbzip2, one per chunk) decompresses whole, as `bzip2 -d` does: the decoder stopped after the first stream, and firmware extraction unpacked each stream on its own, so a tar spanning them lost the files across stream boundaries without a word
+      — claimed: Agapenordev, branch bugfix/r3.12-bzip2-concatenated-streams
 ### R3.13 Web inspection correctness
 Owner: open · Status: in progress
 - [x] Decode character references in HTML page titles before returning their displayed text.

@@ -13,7 +13,7 @@ use craft_anything_formats::{decompress, tarcpio, zip};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -408,9 +408,14 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         }
         scan_truncated |= scan.truncated;
         let regions = scan.regions;
+        // Later bzip2 streams an earlier region already read (pbzip2 writes one stream per chunk).
+        let mut read_with_earlier: BTreeSet<usize> = BTreeSet::new();
         for (k, r) in regions.iter().enumerate() {
             ctx.cancel.check()?;
             let start = usize::try_from(r.offset).unwrap_or(usize::MAX);
+            if r.kind == "bzip2" && read_with_earlier.contains(&start) {
+                continue;
+            }
             let next_start = regions.get(k + 1).and_then(|n| usize::try_from(n.offset).ok()).unwrap_or(job.data.len());
             let end = r.end().and_then(|e| usize::try_from(e).ok()).unwrap_or(next_start).min(job.data.len());
             let Some(slice) = job.data.get(start..end) else { continue };
@@ -452,7 +457,13 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                     decompress_into(&mut produced, &sub, decompress::lzma(slice, w.remaining()).map_err(|e| e.to_string()), &mut w, &label)
                 }
                 (Unpack::Decompress, "bzip2") => {
-                    decompress_into(&mut produced, &sub, decompress::bzip2(slice, w.remaining()).map_err(|e| e.to_string()), &mut w, &label)
+                    // The streams after this one continue its data (a tar can span them), so read
+                    // them together, from here to the end of the data.
+                    let streams = decompress::bzip2_streams(job.data.get(start..).unwrap_or(slice), w.remaining()).map(|(d, starts)| {
+                        read_with_earlier.extend(starts.into_iter().map(|s| start + s));
+                        d
+                    });
+                    decompress_into(&mut produced, &sub, streams.map_err(|e| e.to_string()), &mut w, &label)
                 }
                 (Unpack::Decompress, "zstd") => {
                     decompress_into(&mut produced, &sub, decompress::zstd(slice, w.remaining()).map_err(|e| e.to_string()), &mut w, &label)
@@ -797,6 +808,25 @@ mod tests {
             assert_eq!(got, content, "{kind}");
             std::fs::remove_dir_all(&out).unwrap();
         }
+    }
+
+    /// pbzip2 writes a `.bz2` as one stream per chunk, and what's inside (a tar, say) runs across
+    /// them: the streams are decompressed together, once, not each on its own.
+    #[test]
+    fn concatenated_bzip2_streams_unpack_as_one() {
+        // `b"first stream\n"` and `b"second stream\n"`, each compressed by Python 3.13's `bz2.compress`.
+        let hex = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<u8>>();
+        let mut data = hex("425a68393141592653592a045d3800000251800010400023221c002000310030201a62730b4908271e2ee48a70a1205408ba70");
+        data.extend(hex("425a683931415926535984529094000005d180001040002e039c0020002200d0d040d0340504bd384f1e1e2ee48a70a12108a52128"));
+        let p = craft_anything_testkit::temp_file("data.bz2", &data);
+        let e = Engine::new(crate::testing::session());
+        let out = fresh_out("bz");
+        let v = call(&e, "firmware_image_extract", json!({"path": p, "output_directory": out}));
+        let outputs = v["result"]["outputs"].to_string();
+        assert_eq!(std::fs::read(out.join("0-bzip2.extracted/decompressed.bin")).unwrap_or_default(), b"first stream\nsecond stream\n", "{outputs}");
+        let decompressed = v["result"]["outputs"].as_array().unwrap().iter().filter(|o| o["action"] == "decompressed").count();
+        assert_eq!(decompressed, 1, "the second stream isn't unpacked again on its own: {outputs}");
+        std::fs::remove_dir_all(&out).unwrap();
     }
 
     #[test]
