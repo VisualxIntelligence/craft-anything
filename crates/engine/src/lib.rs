@@ -16,6 +16,11 @@ pub const AGENT_APP_PREAPPROVED_TOOLS: &[&str] = &["rebuild_start", ASSETS_SPEND
 
 /// The tools that spend the person's money on generated assets, within the project's budget.
 pub const ASSETS_SPENDING_TOOLS: [&str; 2] = ["assets_image_generate", "assets_model_generate"];
+
+/// Tools that merge `config.toml` themselves against the session's current snapshot (`ai_model_set`
+/// via `save_agent_selection`). Skipping the pre-call reload lets them detect stale, damaged or
+/// newer on-disk settings and refuse the save without mutating the session.
+const OWN_SETTINGS_MERGE_TOOLS: &[&str] = &["ai_model_set"];
 pub mod failure_log;
 pub mod feed;
 pub mod inbox;
@@ -401,7 +406,17 @@ impl Engine {
         session.label(spec.id);
         // Never waits: if the app's session is busy, this call still checks disk for external
         // settings changes, except for approvals (below), which it can't check without the app.
-        let followed = self.sync_settings(&mut session);
+        // Tools in `OWN_SETTINGS_MERGE_TOOLS` skip this pre-call reload because they merge
+        // `config.toml` against the session's own snapshot and must reject stale or damaged files
+        // without mutating the session.
+        let followed = if OWN_SETTINGS_MERGE_TOOLS.contains(&spec.id) {
+            match self.app() {
+                Some(app) => app.try_session().map(|app| session.follow(&app)).is_some(),
+                None => true,
+            }
+        } else {
+            self.sync_settings(&mut session)
+        };
         let settings_rev_before = session.settings_rev();
         if let Some(keys) = self.asset_keys.keys.lock().unwrap_or_else(PoisonError::into_inner).clone() {
             session.ext.insert(keys);
