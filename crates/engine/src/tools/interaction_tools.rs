@@ -704,7 +704,11 @@ fn kinds_of_from(ws: Option<&Workspace>, tool: &str, input: &Value, from: Option
     // substring check alone would miss it. Paths keep their case: on a Mac or Linux `/Users/x`
     // isn't `/users/x`.
     let plain: String = command.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect::<String>().to_ascii_lowercase();
-    let names_delete = DELETES.iter().any(|k| c.contains(k) || plain.contains(k)) || shell_words_spoken(command).iter().any(|word| names_a_delete(&word.text));
+    let spoken = shell_words_spoken(command);
+    let names_delete = DELETES.iter().any(|k| c.contains(k) || plain.contains(k))
+        || spoken.iter().any(|word| names_a_delete(&word.text))
+        || spells_a_find_delete(&spoken)
+        || expands_a_command_beside_an_outside_word(&spoken);
     if names_delete && deletes_outside(command, ws, from) {
         kinds.push(ActionKind::DeleteOutside);
     }
@@ -1189,10 +1193,50 @@ fn names_a_shell(word: &str) -> bool {
 
 /// Whether a word names a delete command, with quotes and Unix escapes taken out, so `r\m`,
 /// `"rm"` and `r""m` are seen as `rm`. Only a bare name counts: `./rm` or `app/rm` is the
-/// project's own program, and the guard can't know what it does.
+/// project's own program, and the guard can't know what it does. On Windows a bare `rm.exe` or
+/// `del.cmd` runs the same program as `rm` or `del`, so a Windows executable suffix doesn't make it
+/// anything else.
 fn names_a_delete(word: &str) -> bool {
+    matches!(bare_command_name(word).as_str(), "rm" | "rmdir" | "rd" | "del" | "erase" | "remove-item" | "ri" | "unlink" | "shred")
+}
+
+/// Whether a word names a command that runs its delete on a list it reads (`xargs`, `parallel`):
+/// the targets come from standard input or a file, so no operand of the delete says where it lands.
+fn names_a_runner(word: &str) -> bool {
+    matches!(bare_command_name(word).as_str(), "xargs" | "parallel")
+}
+
+/// A command word in lower case with quotes and Unix escapes taken out and a Windows executable
+/// suffix dropped.
+fn bare_command_name(word: &str) -> String {
     let plain: String = word.chars().filter(|ch| !matches!(ch, '\\' | '^')).collect();
-    matches!(plain.trim_matches(['"', '\'']).to_ascii_lowercase().as_str(), "rm" | "rmdir" | "rd" | "del" | "erase" | "remove-item" | "ri" | "unlink")
+    let name = plain.trim_matches(['"', '\'']).to_ascii_lowercase();
+    match name.rsplit_once('.') {
+        Some((stem, "exe" | "com" | "bat" | "cmd")) => stem.to_string(),
+        _ => name,
+    }
+}
+
+/// Whether a `find` deletes what it matches with its own `-delete`: no delete command is spelled,
+/// so the word scan would see nothing to check. Its start points are then read as delete operands.
+fn spells_a_find_delete(words: &[ShellWord]) -> bool {
+    words.iter().any(|word| !word.quoted && word.text == "-delete")
+}
+
+/// Whether a command the shell expands (`$X`, `$(which rm)`, a backtick) is run beside a word that
+/// plainly reaches outside the project: an absolute or home path, or one that climbs. The expansion
+/// can be any program, a delete included, and the text doesn't say which, so it is read as a delete
+/// and its operands are checked. An expanded command with only relative operands (`$CC main.c`) is
+/// an ordinary build step and is left alone.
+fn expands_a_command_beside_an_outside_word(words: &[ShellWord]) -> bool {
+    let separator = |word: &ShellWord| !word.quoted && word.text.contains([';', '|', '(', ')', '\n', '&']);
+    let reaches = |word: &ShellWord| {
+        let text = word.text.as_str();
+        text.starts_with(['/', '~']) || text.contains("..") || text.get(1..3).is_some_and(|d| d == ":/" || d == ":\\")
+    };
+    words.iter().enumerate().any(|(i, word)| {
+        (i == 0 || separator(&words[i - 1])) && has_expansion(&word.text) && words.iter().enumerate().any(|(j, other)| j != i && reaches(other))
+    })
 }
 
 /// A Windows drive or UNC path on a host that can't open it (the tests read Windows paths on
@@ -1248,10 +1292,17 @@ fn windows_normalizes(path: &str) -> bool {
 fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -> bool {
     let words = shell_words_spoken(command);
     let plain: String = command.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect::<String>().to_ascii_lowercase();
-    let text_delete = DELETES.iter().any(|k| plain.contains(k)) || words.iter().any(|word| names_a_delete(&word.text));
+    let text_delete = DELETES.iter().any(|k| plain.contains(k))
+        || words.iter().any(|word| names_a_delete(&word.text))
+        || spells_a_find_delete(&words)
+        || expands_a_command_beside_an_outside_word(&words);
     if !text_delete {
         // The build tool checks every command; a command that doesn't delete has nothing to check.
         return false;
+    }
+    if words.iter().any(|word| names_a_runner(&word.text)) {
+        // `xargs rm` and `parallel rm` delete what a list names, and the list isn't in the text.
+        return true;
     }
     if has_ambiguous_quote(command) || has_ambiguous_escape(command) {
         return true;
@@ -2710,6 +2761,66 @@ mod tests {
         }
         assert!(command_deletes_outside("rm -rf rootlink/", &w, &w.app_dir()), "the root through a link");
         assert!(command_deletes_outside("rm -rf rootlink", &w, &w.app_dir()), "a link to the root is refused even bare");
+    }
+
+    /// Windows runs `rm.exe` or `del.cmd` as the bare command, so a delete spelled with an
+    /// executable suffix is the same delete: outside the project it is refused, inside it is not.
+    #[test]
+    fn a_delete_with_a_windows_executable_suffix_is_still_a_delete() {
+        let (_d, w) = ws();
+        for cmd in [
+            "rm.exe -rf C:/Users/me/Documents",
+            "RM.EXE -rf C:/Users/me/Documents",
+            "\"rm.exe\" -rf C:/Users/me/Documents",
+            "rmdir.exe C:/Users/me/Documents",
+            "unlink.exe C:/Users/me/Documents",
+            "del.cmd C:/Users/me/Documents",
+            "cd app && rm.com -rf C:/Users/me/Documents",
+        ] {
+            assert!(command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
+            assert!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})).contains(&ActionKind::DeleteOutside), "{cmd}");
+        }
+        for cmd in ["rm.exe -rf reports", "del.exe reports"] {
+            assert!(!command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd} stays inside the project");
+        }
+    }
+
+    /// A delete that spells no delete command or no operand still goes where it goes: `find
+    /// -delete` removes what it matches under its start points, `shred -u` removes its file, and
+    /// `xargs rm` or `parallel rm` removes what a list names, which the text doesn't show. Outside
+    /// the project they are refused; inside it a `find -delete` and a `shred` are not.
+    #[test]
+    fn a_find_delete_a_shred_and_a_listed_delete_are_checked_like_rm() {
+        let (_d, w) = ws();
+        for cmd in [
+            "find C:/Users/me/Documents -delete",
+            "find C:/Users/me/Documents -name x -delete",
+            "cd app && find C:/Users/me/Documents -type f -delete",
+            "find .. -delete",
+            "shred -u C:/Users/me/Documents/a.txt",
+            "cat list.txt | xargs rm -rf",
+            "xargs -0 rm < list.txt",
+            "ls | parallel rm",
+            "ls | XARGS.EXE del",
+            "$X -rf C:/Users/me/Documents",
+            "\"$(which rm)\" -rf C:/Users/me/Documents",
+            "echo hi && $X -rf C:/Users/me/Documents",
+        ] {
+            assert!(command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
+            assert!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})).contains(&ActionKind::DeleteOutside), "{cmd}");
+        }
+        for cmd in [
+            "find reports -name x -delete",
+            "find reports -name '*.o' -delete",
+            "find . -name x",
+            "shred -u notes.txt",
+            "ls | xargs echo",
+            "$CC main.c",
+            "$CC -o out main.c",
+            "echo $HOME",
+        ] {
+            assert!(!command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd} stays inside the project");
+        }
     }
 
     /// A wrapper can move where a later delete runs, and a shell construct can move the shell

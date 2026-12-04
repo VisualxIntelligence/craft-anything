@@ -614,6 +614,18 @@ fn cfg_value(key: &str, value: &str) -> Option<bool> {
             "sgx" => cfg!(target_env = "sgx"),
             "uclibc" => cfg!(target_env = "uclibc"),
             "newlib" => cfg!(target_env = "newlib"),
+            "macabi" => cfg!(target_env = "macabi"),
+            "mlibc" => cfg!(target_env = "mlibc"),
+            "nto70" => cfg!(target_env = "nto70"),
+            "nto71" => cfg!(target_env = "nto71"),
+            "nto71_iosock" => cfg!(target_env = "nto71_iosock"),
+            "ohos" => cfg!(target_env = "ohos"),
+            "p1" => cfg!(target_env = "p1"),
+            "p2" => cfg!(target_env = "p2"),
+            "p3" => cfg!(target_env = "p3"),
+            "relibc" => cfg!(target_env = "relibc"),
+            "sim" => cfg!(target_env = "sim"),
+            "v5" => cfg!(target_env = "v5"),
             _ => return None,
         }),
         "target_abi" => Some(match value {
@@ -649,6 +661,18 @@ fn cfg_value(key: &str, value: &str) -> Option<bool> {
             "sony" => cfg!(target_vendor = "sony"),
             "sun" => cfg!(target_vendor = "sun"),
             "wrs" => cfg!(target_vendor = "wrs"),
+            "amd" => cfg!(target_vendor = "amd"),
+            "espressif" => cfg!(target_vendor = "espressif"),
+            "ibm" => cfg!(target_vendor = "ibm"),
+            "kmc" => cfg!(target_vendor = "kmc"),
+            "mti" => cfg!(target_vendor = "mti"),
+            "nintendo" => cfg!(target_vendor = "nintendo"),
+            "openwrt" => cfg!(target_vendor = "openwrt"),
+            "risc0" => cfg!(target_vendor = "risc0"),
+            "unikraft" => cfg!(target_vendor = "unikraft"),
+            "uwp" => cfg!(target_vendor = "uwp"),
+            "vex" => cfg!(target_vendor = "vex"),
+            "win7" => cfg!(target_vendor = "win7"),
             _ => return None,
         }),
         "target_pointer_width" => Some(match value {
@@ -817,6 +841,12 @@ eframe = "0.37"
         assert_eq!(cargo_target_matches("cfg(not(target_abi = \"\"))"), !cfg!(target_abi = ""));
         assert_eq!(cargo_target_matches("cfg(target_abi = \"eabihf\")"), cfg!(target_abi = "eabihf"));
         assert!(!cargo_target_matches("cfg(target_abi = \"future-abi\")"), "an ABI this code can't read stays out");
+        assert_eq!(cargo_target_matches("cfg(target_env = \"ohos\")"), cfg!(target_env = "ohos"));
+        assert_eq!(cargo_target_matches("cfg(not(target_env = \"ohos\"))"), !cfg!(target_env = "ohos"));
+        assert_eq!(cargo_target_matches("cfg(not(target_env = \"p2\"))"), !cfg!(target_env = "p2"));
+        assert_eq!(cargo_target_matches("cfg(target_vendor = \"espressif\")"), cfg!(target_vendor = "espressif"));
+        assert_eq!(cargo_target_matches("cfg(not(target_vendor = \"espressif\"))"), !cfg!(target_vendor = "espressif"));
+        assert_eq!(cargo_target_matches("cfg(not(target_vendor = \"win7\"))"), !cfg!(target_vendor = "win7"));
         assert!(!cargo_target_matches("cfg(target_os = \"none\")"));
         assert!(!cargo_target_matches("cfg(feature = \"x\")"));
         assert!(!cargo_target_matches("cfg(target_feature = \"sse2\")"));

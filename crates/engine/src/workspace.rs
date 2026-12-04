@@ -599,7 +599,8 @@ fn default_asset_budget() -> f64 {
 /// One generated asset (a picture or a 3D model) and what it cost.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssetRecord {
-    /// Where it was saved, relative to app/.
+    /// Where it was saved, relative to app/; empty for a generation that failed after it was, or
+    /// may have been, charged for (its cost still counts against the budget).
     pub file: String,
     /// "image" or "model".
     pub kind: String,

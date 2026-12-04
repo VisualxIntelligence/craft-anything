@@ -628,8 +628,12 @@ fn a_failed_setup_drops_the_upgrade_intent_of_a_closed_dialog() {
         drop(tx);
         assert!(wait(&mut h, |a| a.ghidra.job.is_none()), "the failed setup is handled (dialog closed: {closed})");
         if !closed {
-            // Still open: the dialog keeps saying what it would bring, so a retry reads right.
-            h.get_by_label_contains("An older Ghidra is installed");
+            assert!(h.state().ghidra.upgrade, "the open dialog keeps its upgrade intent after a failed setup");
+            if craft_anything_engines::ghidra::get::can_install() {
+                h.get_by_label_contains("An older Ghidra is installed");
+            } else {
+                h.get_by_label_contains("from its release page, then choose its folder");
+            }
             continue;
         }
         assert!(!h.state().ghidra.upgrade, "the failed setup leaves no intent behind");

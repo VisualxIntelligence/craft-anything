@@ -3930,6 +3930,11 @@ fn a_resumed_game_builder_hears_the_asset_choice_as_it_is_now() {
     let on = game.follow_up_sections(&cx(&ws, true));
     assert!(on[0].contains("assets_model_generate") && on[0].contains("$5.00"), "{on:?}");
     assert!(game.follow_up_sections(&cx(&ws, false)).is_empty(), "no key: not offered");
+    // Turned off after only a failed, charged generation: nothing was saved to keep.
+    let charge = craft_anything_engine::workspace::AssetRecord { file: String::new(), kind: "model".into(), prompt: "a crate".into(), cost_usd: 0.5, at_ms: 1 };
+    ws.record_asset(charge).unwrap();
+    ws.set_person(|m| m.generate_assets = false).unwrap();
+    assert!(game.follow_up_sections(&cx(&ws, true)).is_empty(), "a charge alone has no assets to keep");
     // Turned off after some were made: say so.
     let rec = craft_anything_engine::workspace::AssetRecord { file: "a.glb".into(), kind: "model".into(), prompt: "a crate".into(), cost_usd: 0.5, at_ms: 1 };
     ws.record_asset(rec).unwrap();
