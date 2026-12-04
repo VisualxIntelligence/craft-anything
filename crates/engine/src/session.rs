@@ -114,6 +114,9 @@ pub struct Session {
     /// Monotonic counter incremented when settings are saved through this session or reloaded from
     /// disk, so parent engines and the UI can tell when `settings` changed.
     settings_rev: u64,
+    /// Parent app session's `settings_rev` when this run session last synced with it (via
+    /// [`Session::follow`]) or applied its own saved settings back to it.
+    followed_app_settings_rev: Option<u64>,
 }
 
 impl Session {
@@ -165,6 +168,7 @@ impl Session {
         self.drop_site_browser_if_chromium_changed(&app.settings);
         self.settings.clone_from(&app.settings);
         self.settings_stamp = app.settings_stamp;
+        self.followed_app_settings_rev = Some(app.settings_rev);
         if let Some(plugins) = app.ext.get::<crate::plugins::Plugins>() {
             self.ext.insert(plugins);
         }
@@ -193,6 +197,18 @@ impl Session {
         self.settings_stamp
     }
 
+    pub(crate) fn followed_app_settings_rev(&self) -> Option<u64> {
+        self.followed_app_settings_rev
+    }
+
+    /// Record the new parent app `settings_rev` after this run's own saved settings were applied
+    /// to it, so a later push from this run does not mistake its own push for an app save.
+    pub(crate) fn advance_followed_app_settings_rev(&mut self, expected: Option<u64>, next: u64) {
+        if self.followed_app_settings_rev == expected {
+            self.followed_app_settings_rev = Some(next);
+        }
+    }
+
     /// Record the current `config.toml` stamp after this process saved `self.settings` to disk, so
     /// subsequent checks don't needlessly re-parse our own write.
     pub fn refresh_settings_stamp(&mut self) {
@@ -208,15 +224,28 @@ impl Session {
         }
     }
 
-    /// Apply settings saved by a child run engine (`Engine::for_a_run`) back into this app session,
-    /// preserving runtime-only flags and dropping any cached browser if `chromium` changed.
-    pub(crate) fn apply_saved_settings(&mut self, mut next: Settings, stamp: Option<crate::settings::SettingsStamp>) {
+    /// Replace `self.settings` and `self.settings_stamp`, preserving runtime-only flags and
+    /// dropping any cached browser if `chromium` changed.
+    fn apply_settings_snapshot(&mut self, mut next: Settings, stamp: Option<crate::settings::SettingsStamp>) {
         next.engines.only_configured = self.settings.engines.only_configured;
         next.not_loaded.clone_from(&self.settings.not_loaded);
         self.drop_site_browser_if_chromium_changed(&next);
         self.settings = next;
         self.settings_stamp = stamp;
         self.settings_rev = self.settings_rev.wrapping_add(1);
+    }
+
+    /// Apply settings saved by a child run engine ([`crate::Engine::for_a_run`]) back into this app
+    /// session only when `self.settings_rev` still matches `expected_rev` (the app revision the run
+    /// last synced with). Returns the new `settings_rev` when applied, or `None` when skipped as
+    /// stale so newer app saves or reloads are kept.
+    pub(crate) fn apply_saved_settings(&mut self, next: Settings, stamp: Option<crate::settings::SettingsStamp>, expected_rev: Option<u64>) -> Option<u64> {
+        if expected_rev != Some(self.settings_rev) {
+            log::debug!("skipping stale run settings push (expected app settings_rev {expected_rev:?}, current {})", self.settings_rev);
+            return None;
+        }
+        self.apply_settings_snapshot(next, stamp);
+        Some(self.settings_rev)
     }
 
     /// Re-read `config.toml` when it exists and its `(mtime, len)` changed since this session last
@@ -248,7 +277,7 @@ impl Session {
                 return false;
             }
         };
-        self.apply_saved_settings(next, Some(stamp));
+        self.apply_settings_snapshot(next, Some(stamp));
         true
     }
 

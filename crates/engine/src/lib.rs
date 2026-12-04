@@ -479,13 +479,24 @@ impl Engine {
         if let ToolOutput::Evidence(ev) = &output {
             session.record((**ev).clone())?;
         }
-        let pushed = (session.settings_rev() != settings_rev_before).then(|| (session.settings.clone(), session.settings_stamp()));
+        let pushed =
+            (session.settings_rev() != settings_rev_before).then(|| (session.settings.clone(), session.settings_stamp(), session.followed_app_settings_rev()));
         drop(session);
-        if let Some((settings, stamp)) = pushed
+        // Push the run's saved settings back only when the app session has not saved or reloaded
+        // settings since this run last synced with it; advance our tracked app revision when
+        // applied so a later push from this run doesn't mistake its own push for an app save.
+        let applied = if let Some((settings, stamp, expected_app_rev)) = pushed
             && let Some(app) = self.app()
             && let Some(mut app_session) = app.try_session()
         {
-            app_session.apply_saved_settings(settings, stamp);
+            app_session.apply_saved_settings(settings, stamp, expected_app_rev).map(|new_rev| (expected_app_rev, new_rev))
+        } else {
+            None
+        };
+        if let Some((expected_app_rev, new_rev)) = applied
+            && let Some(mut session) = self.try_session()
+        {
+            session.advance_followed_app_settings_rev(expected_app_rev, new_rev);
         }
         Ok(output)
     }
@@ -919,6 +930,102 @@ mod tests {
         assert!(after.message.contains("new-chromium"), "{}", after.message);
         assert!(!after.message.contains("old-chromium"), "{}", after.message);
         assert_eq!(app.session().settings.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/new-chromium")));
+    }
+
+    /// A run's post-call settings push must not overwrite newer settings saved on the app session
+    /// before the push arrives, while a push with no intervening app save (including a follow-up
+    /// push after the run's own earlier push) must still be applied.
+    #[test]
+    fn stale_run_settings_push_does_not_overwrite_newer_app_settings() {
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        fn save_chromium(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+            let path = PathBuf::from(params["path"].as_str().unwrap());
+            let mut next = ctx.session.settings.clone();
+            next.engines.tools.chromium = Some(path);
+            next.save_to(&ctx.session.settings_path())?;
+            ctx.session.drop_site_browser_if_chromium_changed(&next);
+            ctx.session.settings = next;
+            ctx.session.refresh_settings_stamp();
+            ctx.report(None, "saved");
+            Ok(ToolOutput::Value(serde_json::json!({"ok": true})))
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::isolated(dir.path());
+        s.settings.deep_mode = true;
+        s.settings.engines.only_configured = true;
+        s.settings.engines.tools.chromium = Some(PathBuf::from("/nowhere/init-brow"));
+        s.settings.save_to(&s.settings_path()).unwrap();
+        s.refresh_settings_stamp();
+
+        let extra = ToolSpec {
+            id: "test_save_chromium",
+            title: "Save chromium",
+            summary: "Test tool that saves a chromium path.",
+            beginner: "Test tool.",
+            toolset: Toolset::Setup,
+            effects: Effects::MUTATES_SESSION.union(Effects::WRITES_FILESYSTEM),
+            requires: Requires::Nothing,
+            input_schema: tool::empty_schema,
+            run: save_chromium,
+        };
+        let app = Engine::shared(s, vec![extra]);
+        let run = app.for_a_run(|| Session::isolated(dir.path()));
+
+        // Race: the run saves "/nowhere/run-older", and before its push reaches the app, the app
+        // saves a different newer setting of the same length ("/nowhere/app-newer").
+        let app_rev_after_app_save = std::sync::Arc::new(AtomicU64::new(0));
+        let app_for_cb = app.clone();
+        let rev_for_cb = app_rev_after_app_save.clone();
+        let save_newer_in_app = move |_: Progress| {
+            app_for_cb
+                .call("settings_set", serde_json::json!({"key": "engines.tools.chromium", "value": "/nowhere/app-newer"}), CallOptions::new(Caller::Ui))
+                .unwrap();
+            rev_for_cb.store(app_for_cb.session().settings_rev(), Ordering::Release);
+        };
+        run.call("test_save_chromium", serde_json::json!({"path": "/nowhere/run-older"}), CallOptions::new(Caller::Agent).with_progress(&save_newer_in_app))
+            .unwrap();
+
+        {
+            let app_s = app.session();
+            assert_eq!(
+                app_s.settings.engines.tools.chromium,
+                Some(PathBuf::from("/nowhere/app-newer")),
+                "stale run push must not overwrite newer app settings"
+            );
+            assert_eq!(app_s.settings_rev(), app_rev_after_app_save.load(Ordering::Acquire), "skipped stale push must not bump app settings_rev");
+        }
+        // The run's next call follows the app's newer settings.
+        let _ = run.call("core_session_show", Value::Null, CallOptions::new(Caller::Agent)).unwrap();
+        assert_eq!(run.session().settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/app-newer")));
+
+        // Normal path: when the app does not save in between, the run's setting is applied.
+        run.call("test_save_chromium", serde_json::json!({"path": "/nowhere/run-fresh"}), CallOptions::new(Caller::Agent)).unwrap();
+        assert_eq!(app.session().settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/run-fresh")));
+
+        // Follow-up push while the app is briefly busy during pre-call sync (so `follow` cannot
+        // run): the run's own previous push must not be mistaken for an app save.
+        let locked = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let released = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (app_t, locked_t, release_t, released_t) = (app.clone(), locked.clone(), release.clone(), released.clone());
+        let holder = std::thread::spawn(move || {
+            let busy = app_t.session();
+            locked_t.wait();
+            release_t.wait();
+            drop(busy);
+            released_t.wait();
+        });
+        locked.wait();
+        let unblock_app = move |_: Progress| {
+            release.wait();
+            released.wait();
+        };
+        run.call("test_save_chromium", serde_json::json!({"path": "/nowhere/run-next2"}), CallOptions::new(Caller::Agent).with_progress(&unblock_app)).unwrap();
+        holder.join().unwrap();
+        assert_eq!(app.session().settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/run-next2")));
     }
 
     /// Reloading `deep_mode = true` from disk must not flip an already-started Clean room run.
