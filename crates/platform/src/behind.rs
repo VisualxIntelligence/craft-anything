@@ -21,7 +21,7 @@ const READY_WITHIN: Duration = Duration::from_secs(15);
 pub(crate) enum Started {
     /// Ready for the program's process id.
     #[cfg(windows)]
-    Ready(KeepBehind),
+    Ready(Box<KeepBehind>),
     /// Not on Windows, or the helper couldn't start (logged): the program opens as it would have
     /// anyway, which never fails a run.
     Unavailable,
@@ -118,7 +118,7 @@ fn start_for(owner: u32, limit: Duration, cancel: Option<&Cancel>) -> Started {
         return Started::Unavailable;
     }
     let stdin = helper.take_stdin();
-    Started::Ready(KeepBehind { helper, stdin })
+    Started::Ready(Box::new(KeepBehind { helper, stdin }))
 }
 
 #[cfg(not(windows))]

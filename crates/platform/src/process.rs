@@ -316,7 +316,7 @@ impl Process {
         let behind: Option<Box<crate::behind::KeepBehind>> = if self.behind {
             match crate::behind::start(self.wall, self.cancel.as_ref()) {
                 #[cfg(windows)]
-                crate::behind::Started::Ready(b) => Some(Box::new(b)),
+                crate::behind::Started::Ready(b) => Some(b),
                 crate::behind::Started::Unavailable => None,
                 #[cfg(windows)]
                 crate::behind::Started::Cancelled => return Err(ToolError::cancelled()),
