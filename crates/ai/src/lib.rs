@@ -705,7 +705,14 @@ impl AiHub {
     /// Look for keys, local servers and agent CLIs (runs quickly; network probes are bounded).
     /// Things already configured (by name) are left out.
     pub fn detect(&self) -> Vec<Detected> {
-        leave_out_set_up(detect::detect_all(), &self.backends())
+        self.detect_report().found
+    }
+
+    /// [`Self::detect`], with the parts of the scan that gave no answer.
+    pub fn detect_report(&self) -> detect::Detection {
+        let mut report = detect::detect_report();
+        report.found = leave_out_set_up(report.found, &self.backends());
+        report
     }
 
     /// Why a coding agent people expect may not be found (only the Claude desktop app, say).

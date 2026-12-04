@@ -470,6 +470,8 @@ pub fn need_builder_modal(app: &mut CraftApp, ui: &mut Ui, start: bool, close: &
         if found.is_empty() {
             ui.label(RichText::new(tr("No coding agent was found on this computer yet.")).color(t.text_dim));
         }
+        // The dialog lists coding agents only.
+        crate::detect_tabs::left_out_line(ui, &app.detect_left_out, crate::detect_tabs::DetectTab::Harnesses);
         // Agents on other computers (from `~/.ssh/config`) are offered without checking them, so
         // they don't make the hints about this one any less true.
         let hints = if found.iter().all(|b| b.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty())) { &app.detect_hints[..] } else { &[] };

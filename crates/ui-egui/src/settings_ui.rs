@@ -1101,7 +1101,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     widgets::caption(ui, "Found on this computer");
     let tab = ui
         .horizontal_wrapped(|ui| {
-            let tab = crate::detect_tabs::buttons(ui, &mut app.state.detect_tab, &detected);
+            let tab = crate::detect_tabs::buttons(ui, &mut app.state.detect_tab, &detected, &app.detect_left_out);
             if app.detecting {
                 ui.add(crate::widgets::Spinner::new().color(t.accent));
             } else if widgets::secondary(ui, Some("radar"), "Detect").clicked() {
@@ -1115,6 +1115,9 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     if tab == crate::detect_tabs::DetectTab::Custom {
         server_form(app, ui);
         return;
+    }
+    if !app.detecting {
+        crate::detect_tabs::left_out_line(ui, &app.detect_left_out, tab);
     }
     if detected.is_empty() && !app.detecting {
         ui.label(

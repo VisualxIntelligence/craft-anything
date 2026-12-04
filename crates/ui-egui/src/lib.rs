@@ -177,8 +177,9 @@ pub enum Done {
         result: Result<Value, ToolError>,
         detach_workspace: bool,
     },
-    /// What a scan found, and why an expected coding agent may be missing.
-    Detected(Vec<Detected>, Vec<craft_anything_ai::detect::DetectHint>),
+    /// What a scan found and which of its parts gave no answer, and why an expected coding agent
+    /// may be missing.
+    Detected(craft_anything_ai::detect::Detection, Vec<craft_anything_ai::detect::DetectHint>),
     /// A local agent's check: its status or error, and how it's billed and the account its own
     /// status names, when the check found out (#170).
     AgentConnection(String, Result<String, String>, Option<(craft_anything_ai::Billing, Option<String>)>),
@@ -567,6 +568,8 @@ pub struct CraftApp {
     pub detected: Option<Vec<Detected>>,
     /// Why an expected coding agent may be missing, from the last scan.
     pub detect_hints: Vec<craft_anything_ai::detect::DetectHint>,
+    /// The parts the last scan left out, so a short list isn't taken for all there is.
+    pub detect_left_out: Vec<craft_anything_ai::detect::LeftOut>,
     pub detecting: bool,
     /// Local agent checks: None while the worker runs, then a credential-free status or error.
     pub agent_connections: std::collections::BTreeMap<String, Option<Result<String, String>>>,
@@ -773,6 +776,7 @@ impl CraftApp {
             missing_key: Default::default(),
             detected: None,
             detect_hints: Vec::new(),
+            detect_left_out: Vec::new(),
             detecting: false,
             agent_connections: Default::default(),
             agent_sign_ins: Default::default(),
@@ -1690,7 +1694,7 @@ impl CraftApp {
         }
         self.detecting = true;
         let hub = self.hub.clone();
-        self.jobs.spawn("Look for AI on this computer", true, move |_| Ok(Done::Detected(hub.detect(), hub.detect_hints())));
+        self.jobs.spawn("Look for AI on this computer", true, move |_| Ok(Done::Detected(hub.detect_report(), hub.detect_hints())));
     }
 
     /// Check a selected local agent through the headless API without blocking the UI.
@@ -2145,11 +2149,12 @@ impl CraftApp {
                     self.toast(e.for_people(), true);
                 }
             },
-            Done::Detected(d, hints) => {
+            Done::Detected(report, hints) => {
                 self.detect_hints = hints;
                 self.detecting = false;
-                self.log(false, format!("Found {} AI option(s) on this computer", d.len()));
-                self.detected = Some(d);
+                self.log(false, format!("Found {} AI option(s) on this computer", report.found.len()));
+                self.detect_left_out = report.left_out;
+                self.detected = Some(report.found);
             }
             Done::AgentConnection(name, result, sign_in) => {
                 let stale = self.stale_agent_checks.remove(&name);

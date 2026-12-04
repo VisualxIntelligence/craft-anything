@@ -276,6 +276,12 @@ only when it's green and a maintainer has fully reviewed it, code as well as wor
       with the fixture's canonical path, so macOS's `/var` → `/private/var` alias does not fail
       the test. Remote expansion and special-character quoting checks are retained — PR #949
       — claimed: Codex, branch test/r5.2-macos-remote-query-path
+- [x] The UI smoke test `a_role_save_that_fails_part_way_shows_what_was_saved` failed once in the
+      Linux gate with the builder still `None`: its app put the AIs in the engine session but not
+      in the hub's own settings file, so a save running while a frame held the session read the
+      empty file and dropped the builder. `stand_in_app` saves the same AIs to the hub, the test
+      waits for any earlier save, and a regression covers the busy fallback; commit `f4205916`
+      — claimed: AlexJoaquimPereira, branch test/r5.2-role-save-flake-2556
 - [x] `claude_codes_account_folder_is_set_in_settings` (ui-egui smoke) failed about one CI run in
       ten: every job that changes an AI hands back a snapshot of the backends, and one read before
       a save could be shown after it, putting the old folder back (in the app too, until the next
@@ -680,6 +686,10 @@ been run live.
       text reads as exactly that type (an integer for an integer field, a float for a number
       field). Optional fields in `anyOf`/`oneOf` alternatives follow their referenced object.
       Everything else stays as sent and gets the existing refusal with its pointer. — PR #1842
+- [x] A number field whose schema is only `anyOf`/`oneOf` alternatives with no `type` beside them
+      (`anyOf: [integer, null]`, common in plugin schemas) takes a number written as text too: such
+      a schema allowed text only when no alternative listed a type, not whenever it had no `type`
+      — claimed: Agapenordev, branch bugfix/r5.4-params-anyof-numbers
 - [ ] Find how each local server is told its context size and set it, or stop with a plain message
       when the prompt won't fit. We assume 24k and send no `num_ctx`, which an OpenAI-style endpoint
       may ignore anyway; LM Studio refused a 12.6k prompt on its 8k default (#73). Ollama 0.40.15
@@ -742,6 +752,9 @@ been run live.
 - [x] Find LM Studio on another port (#73): the port in its settings file (when it is there) and
       the ports 1235-1239 are probed like the usual servers; OpenCode's own `baseURL`s were already
       read (#83)
+- [x] Find Lemonade on its usual port (#2462): `http://127.0.0.1:13305/api/v1` is probed with the
+      other usual servers
+      — claimed: bflatastic, branch bugfix/r5.4-lemonade-port
 - [ ] Check live that LM Studio on `--port 1235` is offered, and where its settings file is on
       Windows, macOS and Linux (`LM_STUDIO_SETTINGS` is from memory of its folders, not verified)
 - [x] "Look for AI" (`detect::probe_local`) saved the first chat model a local server lists; LM
@@ -852,8 +865,10 @@ Owner: open · Status: todo
       is not retried, since a sent request may already be billed. A GET cut short the same way is
       simply asked again, since repeating it is safe
       — claimed: AlexJoaquimPereira, branch bugfix/r5.5-interrupted-ai-call
-- [ ] The same interrupted-call reading remains in `install.rs`'s download: say interrupted there
+- [x] The same interrupted-call reading remains in `install.rs`'s download: say interrupted there
       too (the MCP client is covered by #2354 and #2206; fal's paid POST and download by #2426)
+      — an interrupted engine download now says so and asks to try again, and a read cut short
+      mid-download is read again
 - [x] Show the provider's own reason: #369 bought $10 of credit and got only "OpenRouter answered
       400: Provider returned error". Find the reason in the response body and show it — PR #542
 - [x] A Claude build failed with 400 "Invalid `signature` in `thinking` block" once the conversation
@@ -896,9 +911,10 @@ Owner: open · Status: todo
       after its picture was made says the picture is saved and paid for, and gives its `app/` path
       as `image` so a retry doesn't pay for another picture
       — claimed: AlexJoaquimPereira, branch bugfix/r5.5-fal-generation-timeout
-- [ ] A paid generation that may have been billed isn't counted against the project's asset budget,
+- [x] A paid generation that may have been billed isn't counted against the project's asset budget,
       because cost is recorded only when the file is saved: charge the estimate when the POST may
       have been billed, so the budget matches what fal charged
+      — claimed: Agapenordev, branch bugfix/r5.5-charge-possibly-billed-assets
 - [x] Each build has an engine of its own: sharing the app's session, whose `attach` points
       at whichever project started last, sent a build's files and asset spending to the wrong project
       (`build.parallel` is 2 by default). It takes on settings and project permissions from the
@@ -1948,6 +1964,31 @@ Owner: open · Status: in progress
       from broken records, bound the reads, and preserve the recorded files on failure.
       An interrupted state study without its final inventory does not block later checks
       — claimed: Afloat16, branch bugfix/r2.7-website-capture-inventories
+- [x] A build started with the Rust game default (`--build-with rust`, recorded as "Rust + macroquad")
+      that writes eframe records "Rust + egui (eframe)" instead, following what was built: the
+      post-turn update keeps a game engine's stack, and `used_in` reads only package.json, so a
+      Rust game default is never re-read from Cargo.toml. Unity, Unreal Engine, Godot and named
+      stacks stay. `recorded_after_build` reads Cargo.toml for the Rust game default only, so a
+      macroquad game with an egui overlay stays macroquad and a leftover Cargo.toml can't replace
+      a named stack; commit `5c90ce18`
+      — claimed: AlexJoaquimPereira, branch bugfix/r2.7-rust-stack-after-build
+- [x] A Rust build whose eframe (or egui) is declared only for the active build target
+      (`[target.'cfg(windows)'.dependencies]`, or a target triple) still records the Rust game
+      default: `cargo_dependencies` reads only `[dependencies]`. Read the target tables the host
+      selects, leave another target's out, and cover the active and inactive cases (review of
+      #2602); commit `c92da2c4`
+      — claimed: AlexJoaquimPereira, branch bugfix/r2.7-rust-target-deps
+- [x] A Cargo library declared only for the build's target ABI (`[target.'cfg(target_abi = "")'.dependencies]`,
+      or `eabihf`/`macabi`) is dropped from the Rust stack: `cfg_value` reads the other target keys but
+      not `target_abi`. Read Cargo's ABI values, including the empty one, and cover the active and
+      inactive cases; commit `8a797cd3`
+      — claimed: AlexJoaquimPereira, branch bugfix/r2.7-rust-target-abi
+- [x] `cfg_value` still treats current Cargo target values it doesn't list as unreadable:
+      `target_env` has `sim`, `macabi`, `relibc`, `ohos`, `mlibc`, `p1`–`p3`, `nto*` and `v5`;
+      `target_vendor` has `espressif`, `uwp`, `win7`, `kmc`, `nintendo`, `mti`, `vex`, `unikraft`,
+      `risc0`, `openwrt`, `ibm` and `amd`. Read every value rustc reports for those keys, as
+      `target_abi` now does, and cover the active and inactive cases.
+      — claimed: Agapenordev, branch bugfix/r2.7-cargo-target-values
 
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress
@@ -2077,10 +2118,14 @@ Gaps found while using the app for real projects.
       drawing unfocused (Unity's `runInBackground`). Play still opens it in front. It's the builder's
       to do, so a build made before reads it only in a new brief, and nothing checks it was done.
       Not run live — claimed: tanish2k09, branch feature/r2.9-check-window-behind
-- [ ] A runtime study's check also starts the build normally (`native_window_capture`) to picture
+- [x] A runtime study's check also starts the build normally (`native_window_capture`) to picture
       it beside the original, and that start still comes up in front with focus. Starting a program
       without focus needs `STARTUPINFO`'s show mode, which std has only unstable
-      (`CommandExt::show_window`, rust-lang/rust#127544), or a safe window crate to send it back
+      (`CommandExt::show_window`, rust-lang/rust#127544), or a safe window crate to send it back.
+      Builds made before the contract (in-progress and old projects) also still open their check
+      window on top, unfocused, where it catches a stray click: on Windows, send every check's
+      windows behind from our side, whatever the build does
+      — claimed: tanish2k09, branch feature/r2.9-keep-check-windows-behind
 - [x] Keep New project's content column fixed while the vertical scrollbar animates in or out,
       hiding it when there is nothing to scroll, so switching tabs never shifts the page horizontally
       — claimed: Codex, branch bugfix/r2.9-home-scrollbar-gutter
@@ -3099,6 +3144,8 @@ Owner: open · Status: in progress
       room, with honest coverage and no pseudo-C at first (#175, third PR); until then
       `image::mode_for` still maps WebAssembly to no mode.
 
+- [x] Triage of a file with no target kind of its own (a squashfs or ext image, an `.xz`, `.bz2` or `.gz` stream, a firmware dump) suggests `firmware_regions_list` beside the raw bytes, since that scan reads all of them; it used to suggest only the raw bytes
+      — claimed: Agapenordev, branch bugfix/r3.11-triage-suggests-firmware-scan
 ### R3.12 Format parser correctness
 
 Owner: open · Status: in progress
@@ -3369,6 +3416,12 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-sqlite-real-affinity
 - [x] Tokenize tight SQLite `CREATE TABLE` identifiers, declared type spans, adjacent column constraints, signed or leading-dot `DEFAULT` clauses (`DEFAULT-5`, `DEFAULT.5`), and semicolon-terminated table options (`STRICT;`, `WITHOUT ROWID;`) without whitespace (#2108). — claimed: Plastic-time, branch bugfix/r3.12-sqlite-tight-type-and-clause-tokens
 - [x] Read `DEFAULT+X'41'` as the blob, and bare `DEFAULT` words with non-ASCII characters or a later `$` as their text, as SQLite does for rows written before the column was added, and skip a byte order mark where a token starts; the `--` after `e` fixture is DDL SQLite creates (#2108 follow-up). — claimed: Plastic-time, branch bugfix/r3.12-sqlite-default-followups
+- [x] Fill an added SQLite column whose DEFAULT wraps its literal in any number of redundant
+      parentheses (`DEFAULT ((5))`, `DEFAULT (((('x'))))`) with that literal, as SQLite reads
+      rows written before the column existed; they showed NULL with the note until this change. A
+      parenthesized expression (`DEFAULT ((5+1))`) and a sign outside the parentheses
+      (`DEFAULT (-(5))`) still show NULL with the note.
+      — claimed: Chr0mium24, branch bugfix/r3.12-evaluate-nested-parentheses-around-a-default
 - [x] A SQLite schema whose `sqlite_schema` b-tree couldn't be read whole (an unreadable child
       page or row, a page of the wrong kind, a walk budget spent) was listed as complete: the
       overview dropped the walk's `incomplete` flag and notes. `schema_truncated` is now set for
@@ -4273,6 +4326,10 @@ Owner: open · Status: in progress
       priority passes so each right-hand module is claimed at most once and lower-priority
       matches cannot steal later exact-path or higher-tier pairs.
       — claimed: Plastic-time, branch bugfix/r3.12-js-compare-exclusive-tiers
+- [x] Index each `js_compare` priority pass by key, and take each module's name without its build
+      hash once, so `app_graphs_compare` and `js_exports_compare` don't rescan the right-hand
+      modules for every left-hand module; tier order and first-free pairing stay the same (#2371).
+      — claimed: bflatastic, branch bugfix/r3.12-indexed-module-comparison
 - [x] Preserve non-empty and distinct vendor versions across duplicate markers or banners in
       `js_compare::compare_versions` so trailing empty or later versions do not overwrite
       earlier version evidence.

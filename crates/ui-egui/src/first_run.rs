@@ -183,7 +183,7 @@ fn brain(app: &mut CraftApp, ui: &mut Ui) {
         app.detected.clone().unwrap_or_default().into_iter().filter(|d| d.suggestion.ssh_host.as_deref().is_none_or(|h| h.trim().is_empty())).collect();
     let tab = ui
         .horizontal_wrapped(|ui| {
-            let tab = crate::detect_tabs::buttons(ui, &mut app.state.detect_tab, &detected);
+            let tab = crate::detect_tabs::buttons(ui, &mut app.state.detect_tab, &detected, &app.detect_left_out);
             if widgets::secondary(ui, Some("refresh-cw"), "Look again").clicked() {
                 app.detect_backends();
             }
@@ -199,6 +199,9 @@ fn brain(app: &mut CraftApp, ui: &mut Ui) {
     }
     ui.add_space(theme::space::SM);
     if tab != crate::detect_tabs::DetectTab::Custom {
+        if !app.detecting {
+            crate::detect_tabs::left_out_line(ui, &app.detect_left_out, tab);
+        }
         let mut shown = 0;
         for d in detected.iter().filter(|d| crate::detect_tabs::tab_of(d) == tab) {
             brain_card(app, ui, d);

@@ -60,6 +60,8 @@ pub const LOCAL_SERVERS: &[(&str, &str)] = &[
     ("LM Studio", "http://127.0.0.1:1234/v1"),
     ("llama.cpp server", "http://127.0.0.1:8080/v1"),
     ("vLLM", "http://127.0.0.1:8000/v1"),
+    // Lemonade serves its OpenAI-compatible API under `/api/v1`, not `/v1` (#2462).
+    ("Lemonade", "http://127.0.0.1:13305/api/v1"),
 ];
 
 #[derive(Debug, Clone)]

@@ -359,10 +359,14 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
             0
         }
         AiCommand::Detect => {
-            emit(&serde_json::to_value(hub.detect()).unwrap_or(Value::Null), f);
+            let report = hub.detect_report();
+            emit(&serde_json::to_value(report.found).unwrap_or(Value::Null), f);
             // On stderr, so the list on stdout stays what scripts read.
             for hint in hub.detect_hints() {
                 eprintln!("note: {} {}", hint.message(), hint.remediation());
+            }
+            for left_out in report.left_out {
+                eprintln!("note: {} The list may be incomplete. Run the command again.", left_out.message());
             }
             0
         }
