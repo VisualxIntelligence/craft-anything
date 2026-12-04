@@ -66,7 +66,7 @@ macro_rules! tool_paths {
 }
 
 // Ghidra is not here: its folder is `GhidraSettings::install_dir`.
-tool_paths!(adb, jadx, apktool, chromium, frida, gdb, lldb, mitmdump, binwalk, unblob, ilspy, java, tshark, objdump, rizin, rtl433, vineflower);
+tool_paths!(adb, jadx, apktool, chromium, frida, gdb, lldb, mitmdump, binwalk, unblob, ilspy, java, tshark, objdump, rizin, rtl433, vineflower, bundletool);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -118,8 +118,9 @@ pub struct Settings {
     /// none follows Auto mode (decide when it's on, ask when it's off).
     pub questions: Option<crate::workspace::Questions>,
     /// Study an app or game target by running it once and picturing its window
-    /// (`native_window_capture` into capture/window.png). Off by default: it runs the person's
-    /// program.
+    /// (`native_window_capture` into capture/window.png); an Android app (a single APK) is
+    /// installed on a connected device or emulator and its screens are tapped through, into
+    /// capture/android-walkthrough/. Off by default: it runs the person's program.
     pub runtime_study: bool,
     /// Recently opened projects and targets.
     pub recent: Vec<PathBuf>,
