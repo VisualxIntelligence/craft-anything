@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "QualityMarks",
+  "description": "The file.",
+  "type": "object",
+  "properties": {
+    "marks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Mark"
+      }
+    },
+    "version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "version",
+    "marks"
+  ],
+  "$defs": {
+    "Exception": {
+      "description": "An excuse for a regression, until a date.",
+      "type": "object",
+      "properties": {
+        "expires": {
+          "description": "The last day it applies, `YYYY-MM-DD`.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why the regression is accepted, in plain words.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason",
+        "expires"
+      ]
+    },
+    "Mark": {
+      "description": "One mark.",
+      "type": "object",
+      "properties": {
+        "contract": {
+          "description": "A digest of the measurement and scope, written with the mark; a mismatch means the scope\nwas edited without a new contract.",
+          "type": "string"
+        },
+        "exception": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Exception"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "description": "Its name: lower-case letters, digits, `-` and `_`.",
+          "type": "string"
+        },
+        "measure": {
+          "$ref": "#/$defs/Measure"
+        },
+        "scope": {
+          "description": "For files and lines, project-relative folders (or files). For similarity, the check's id.\nFor the others, a short label of what the number covers.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "value": {
+          "description": "The best value reached; a build must not be worse. A whole number for files, lines and warnings.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "measure": {
+                "enum": [
+                  "files",
+                  "lines",
+                  "warnings"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "value": {
+                "multipleOf": 1
+              }
+            }
+          }
+        }
+      ],
+      "required": [
+        "id",
+        "measure",
+        "scope",
+        "value",
+        "contract"
+      ]
+    },
+    "Measure": {
+      "description": "What a mark measures. The first two read the project's files; the others are given.",
+      "oneOf": [
+        {
+          "description": "Files under the scope's folders. Lower is better.",
+          "type": "string",
+          "const": "files"
+        },
+        {
+          "description": "Lines of text files under the scope's folders. Lower is better.",
+          "type": "string",
+          "const": "lines"
+        },
+        {
+          "description": "A warning count given by the caller. Lower is better.",
+          "type": "string",
+          "const": "warnings"
+        },
+        {
+          "description": "A test-coverage percent (0 to 100) given by the caller. Higher is better.",
+          "type": "string",
+          "const": "coverage_percent"
+        },
+        {
+          "description": "The latest similarity (0 to 100) of the check named by the scope. Higher is better.",
+          "type": "string",
+          "const": "similarity"
+        }
+      ]
+    }
+  }
+}

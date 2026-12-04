@@ -19,6 +19,8 @@ use crate::session::Session;
 use craft_anything_evidence::{Environment, EvidenceBuilder, ToolError};
 
 pub mod investigation_tools;
+// The quality ratchet: check a project against its marks, tighten them with approval.
+pub mod quality_tools;
 // Readable Markdown/HTML investigation reports from findings + evidence.
 pub mod evidence_groups;
 pub mod native_annotate;
@@ -133,6 +135,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(standin_tools::specs());
     v.extend(interaction_tools::specs());
     v.extend(project_tools::specs());
+    v.extend(quality_tools::specs());
     v.extend(pin_tools::specs());
     v.extend(setup_tools::specs());
     v.extend(build_tools::specs());

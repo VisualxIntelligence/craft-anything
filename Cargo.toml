@@ -54,6 +54,8 @@ craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "cde
 craft-dds = { git = "https://github.com/storytold/craft-libs", rev = "cdee9b8ab61832314609563d8a5b6fc19b555b72" }
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "1f6c3a21f85ed96f8fd4ddd5a959d4e1edbedb24" }
 craft-update = { git = "https://github.com/storytold/craft-libs", rev = "cdee9b8ab61832314609563d8a5b6fc19b555b72" }
+# Calendar dates for quality-mark exceptions; only today's date and date arithmetic are used.
+chrono = { version = "0.4", default-features = false, features = ["now"] }
 thiserror = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"

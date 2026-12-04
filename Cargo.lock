@@ -1414,6 +1414,7 @@ version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
+ "chrono",
  "craft-anything-analysis",
  "craft-anything-disasm",
  "craft-anything-engines",

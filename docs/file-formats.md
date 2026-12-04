@@ -22,6 +22,7 @@ is `crates/engine/src/versioned.rs`.
 | `<folder>/craft-pseudocode-export.json` | `engine::tools::program_facts_tools` (`ExportState`; written by `native_source_folder_write`) | `EXPORT_STATE_VERSION` = 2 (`version`, required; 2 records the source of each function) | version 1 records migrate as built-in code, preserving completed files | refused and never written over |
 | `<project>/feed.json` | `engine::feed` (written by the run and answer clients) | `FEED_VERSION` = 6 (`{version, items}`; a bare list = 0; 4 adds `PlanDismissed`; 5 stops open steps at a run's end; 6 adds optional `Ask.submission` delivery identity) | older answers retain their legacy meaning with no submission identity; saved as current | never written over; the conversation is rebuilt from the project for display |
 | `<project>/inbox/<id>.delivery.json` | `engine::inbox::delivery` (written while holding the request's sidecar OS lock) | `format = "craft-anything-inbox-delivery"`, `version = 1`; request id, submission hash, answer hash and `staged`/`delivered` state | absent means no receipt, not proof of delivery | unsupported, malformed, linked, non-regular and oversized records are preserved and the submission is refused |
+| `<project>/quality-marks.json` | `engine::quality_marks` (`QualityMarks`; written only by `project_quality_tighten` with `approve`) | `MARKS_VERSION` = 1 (`version`, required; `marks` each with `id`, `measure`, `scope`, `value`, `contract`, optional `exception`; schema derived from the record type) | no older version exists; a future change adds a migration step | refused, with "Update Craft Anything", and never written over |
 
 A saved `User` message with pictures is `{text, pictures: [paths]}`, where the pictures are the
 copies in the project's `attachments/`; one without pictures stays the plain string earlier
@@ -39,6 +40,28 @@ request time. The file is capped at 16 MiB; malformed, oversized, unreadable and
 never treated as an absent request or overwritten. Reading does not consume it. Starting a
 worker removes the matching saved record; a failed start or a pause leaves it for retry. This
 backup does not provide exactly-once delivery across a crash after the worker has started.
+
+## Quality marks
+
+`quality-marks.json` keeps the best measured values of a project, so a follow-up build is compared
+with them and not with a commit. The generated schema is
+[`quality-marks.schema.json`](schemas/quality-marks.schema.json).
+
+- A mark measures `files` or `lines` under project folders (`scope`), a given `warnings` count or
+  `coverage_percent`, or the `similarity` of the latest whole result of one check (`scope` is the
+  check's id). Files and lines count at most 100 000 entries and skip the lines of binary files; a
+  folder that is missing or too big, or a link or special file inside the scope, is "could not run":
+  nothing is left out of a count. A mark whose scope was changed reads as regressed even when its
+  measurement is missing.
+- A mark may only improve: files, lines and warnings go down, coverage and similarity go up.
+  `project_quality_tighten` never loosens a mark, drops one or changes a scope. A different scope
+  or measurement is a new contract, so it takes a new `id`. `contract` is a digest of the
+  measurement and scope; a mark whose digest doesn't match was edited by hand and reads as regressed.
+- An `exception` has a `reason` and `expires` (`YYYY-MM-DD`, at most 90 days after the day it was
+  made). Until that day (included) it turns a regression into "excused"; afterwards, or with a date
+  that can't be read, the regression counts.
+- An input that wasn't given counts as "could not run", never as passed. A damaged, oversized or
+  newer file is refused and left as it is.
 
 ## Stand-in cached responses
 
