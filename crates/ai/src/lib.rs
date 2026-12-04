@@ -199,6 +199,7 @@ impl BackendKind {
                 "devin",
                 "kimi-code",
                 "zcode",
+                "minimax-code",
             ],
         }
     }
