@@ -288,28 +288,30 @@ struct Walk {
 /// Expected screen state at the end of a saved walkthrough before appending new steps.
 struct AppendCheck {
     package: Option<String>,
-    /// Sorted `(control_name_with_id, bounds)` for every actionable control on the saved screen.
-    controls: Vec<(String, Option<[i32; 4]>)>,
+    /// Sorted `(control_name_with_id, enabled, bounds)` for every actionable control on the saved screen.
+    controls: Vec<(String, bool, Option<[i32; 4]>)>,
 }
 
-/// Sorted list of `(name_with_id, bounds)` for every actionable control in `tree`, so append
-/// continuity detects both control changes and moved or swapped controls before sending input.
-fn control_layout_signature(tree: &Value) -> Vec<(String, Option<[i32; 4]>)> {
-    let mut out: Vec<(String, Option<[i32; 4]>)> = acted_on(tree, true)
+/// Sorted list of `(name_with_id, enabled, bounds)` for every actionable control in `tree`, so
+/// append continuity detects control changes, enabled-state changes, and moved or swapped controls
+/// before sending input.
+fn control_layout_signature(tree: &Value) -> Vec<(String, bool, Option<[i32; 4]>)> {
+    let mut out: Vec<(String, bool, Option<[i32; 4]>)> = acted_on(tree, true)
         .map(|(name, n)| {
+            let enabled = n.get("enabled").and_then(Value::as_bool).unwrap_or(false);
             let bounds = n.get("bounds").and_then(|b| {
                 let edge = |k: &str| b.get(k).and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok());
                 Some([edge("left")?, edge("top")?, edge("right")?, edge("bottom")?])
             });
-            (name, bounds)
+            (name, enabled, bounds)
         })
         .collect();
     out.sort();
     out
 }
 
-/// Load the last saved capture's package and actionable controls (with bounds) so append mode can
-/// verify the device is still on the exact saved screen before dispatching input.
+/// Load the last saved capture's package and actionable controls (with enabled state and bounds)
+/// so append mode can verify the device is still on the exact saved screen before dispatching input.
 fn load_append_check(dir: &Path, doc: &Value) -> Result<AppendCheck, ToolError> {
     let last = doc
         .get("captures")
@@ -320,6 +322,10 @@ fn load_append_check(dir: &Path, doc: &Value) -> Result<AppendCheck, ToolError> 
         .ok_or_else(|| ToolError::invalid("Cannot append: the last saved capture has no readable controls file to verify screen continuity."))?;
     let saved_tree: Value = serde_json::from_slice(&read_capped(&controls_path, MAX_SAVED)?)
         .map_err(|e| ToolError::invalid(format!("Cannot append: the last saved capture's controls file is not readable JSON: {e}")))?;
+    if saved_tree.get("incomplete").and_then(Value::as_bool) == Some(true) || saved_tree.get("dropped").and_then(Value::as_u64).unwrap_or(0) > 0 {
+        return Err(ToolError::invalid("Cannot append: the last saved capture's UI tree is incomplete, so screen continuity cannot be verified.")
+            .with_remediation("Start a new recording."));
+    }
     let package = last
         .get("package")
         .and_then(Value::as_str)
@@ -1391,6 +1397,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(verify_append_screen(&expected, &swapped).unwrap_err().code, ErrorCode::BadInput);
+
+        // Changed enabled state on an otherwise identical control: rejected.
+        let toggled = android_ui::parse(
+            "<hierarchy>\
+                <node class=\"android.widget.Button\" package=\"com.me.app\" resource-id=\"com.me.app:id/a\" text=\"Item\" clickable=\"true\" enabled=\"true\" bounds=\"[0,100][200,200]\" />\
+                <node class=\"android.widget.Button\" package=\"com.me.app\" resource-id=\"com.me.app:id/b\" text=\"Item\" clickable=\"true\" bounds=\"[0,300][200,400]\" />\
+            </hierarchy>",
+        )
+        .unwrap();
+        assert_eq!(verify_append_screen(&expected, &toggled).unwrap_err().code, ErrorCode::BadInput);
+
+        // An incomplete saved tree is refused in load_append_check before comparing controls.
+        let mut partial_saved = serde_json::to_value(&saved).unwrap();
+        partial_saved["incomplete"] = json!(true);
+        std::fs::write(dir.path().join("step-00.json"), serde_json::to_vec(&partial_saved).unwrap()).unwrap();
+        assert_eq!(load_append_check(dir.path(), &doc).err().map(|e| e.code), Some(ErrorCode::BadInput));
     }
 
     #[test]

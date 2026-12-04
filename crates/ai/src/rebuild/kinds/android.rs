@@ -396,13 +396,14 @@ impl Check for ScreenCheck {
             Err(e) => return Ok(unknown(format!("The recorded walk couldn't be replayed on the rebuild: {}", e.message))),
         };
         let changes: Vec<Value> = replay.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
-        Ok(screen_result(id, round, &changes, replay.get("complete").and_then(Value::as_bool) == Some(false)))
+        let baseline_incomplete = super::android_study::study_outcome(&walk) == Some(false);
+        Ok(screen_result(id, round, &changes, replay.get("complete").and_then(Value::as_bool) == Some(false), baseline_incomplete))
     }
 }
 
 /// The screen check's result from a replay's changes: the likeness, a note with both counts and
 /// what to fix, and what couldn't be compared.
-fn screen_result(id: &str, round: u32, changes: &[Value], stopped_early: bool) -> CheckResult {
+fn screen_result(id: &str, round: u32, changes: &[Value], stopped_early: bool, baseline_incomplete: bool) -> CheckResult {
     let t = tally(changes);
     let diffs = differences(changes);
     let counts = format!("same controls on {} of {} screen(s), same layout on {} of {}", t.same_controls, t.compared, t.alike, t.compared);
@@ -424,6 +425,9 @@ fn screen_result(id: &str, round: u32, changes: &[Value], stopped_early: bool) -
     }
     if stopped_early {
         r.unknowns.push("The walk stopped early on the rebuild, so later screens weren't compared.".into());
+    }
+    if baseline_incomplete {
+        r.unknowns.push("The original's walk ended early, so later screens were not compared.".into());
     }
     r
 }
@@ -649,13 +653,16 @@ mod tests {
             assert!(placement(&bad).is_none());
         }
 
-        let r = screen_result("android-screens", 2, &changes, false);
+        let r = screen_result("android-screens", 2, &changes, false, false);
         assert!(r.note.contains("same controls on 3 of 4 screen(s), same layout on 2 of 4"), "{}", r.note);
         assert_eq!(r.unknowns.len(), 1, "a screen compared without its layout is said: {:?}", r.unknowns);
         assert!(r.unknowns[0].starts_with("1 screen(s) were compared without their layout"));
-        let alike = screen_result("android-screens", 2, &changes[..1], true);
+        let alike = screen_result("android-screens", 2, &changes[..1], true, false);
         assert!(alike.note.contains("same layout on 1 of 1") && !alike.note.contains("Fix these"), "{}", alike.note);
         assert_eq!(alike.unknowns.len(), 1, "stopped early");
+        let partial_baseline = screen_result("android-screens", 2, &changes[..1], false, true);
+        assert_eq!(partial_baseline.unknowns.len(), 1, "partial baseline walk");
+        assert!(partial_baseline.unknowns[0].contains("original's walk ended early"), "{:?}", partial_baseline.unknowns);
     }
 
     #[test]

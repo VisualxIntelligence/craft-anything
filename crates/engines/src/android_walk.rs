@@ -190,6 +190,16 @@ struct Candidates {
 ///   before filtering on mutable `enabled` state so disabling a row does not reassign another row's
 ///   key.
 fn candidates_with_duplicates(tree: &Value) -> Candidates {
+    // Count `resource_id` uniqueness across ALL controls in the tree (independent of tap
+    // eligibility), so a sibling becoming ineligible (e.g. gaining a secret hint) cannot flip an
+    // already-tried control's key from fallback to `id:<rid>`.
+    let mut rid_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for n in nodes(tree) {
+        let rid = text(n, "resource_id");
+        if !rid.is_empty() {
+            *rid_counts.entry(rid.to_string()).or_insert(0) += 1;
+        }
+    }
     let mut found: Vec<(i64, i64, String, String, u32, u32, bool)> = nodes(tree)
         .filter(|n| eligible_clickable(n))
         .filter_map(|n| {
@@ -199,12 +209,6 @@ fn candidates_with_duplicates(tree: &Value) -> Candidates {
         })
         .collect();
     found.sort_by_key(|a| (a.0, a.1));
-    let mut rid_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    for (_, _, rid, _, _, _, _) in &found {
-        if !rid.is_empty() {
-            *rid_counts.entry(rid.clone()).or_insert(0) += 1;
-        }
-    }
     let mut seen: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut unstable_dups: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut items = Vec::new();
@@ -243,6 +247,9 @@ pub fn next(plan: &Plan, first: &Value, current: &Value, app: &str, after_back: 
         // A share sheet, a browser, a permission dialog: one Back, then give up.
         return if after_back { Next::Done(Why::LeftApp) } else { Next::Back };
     }
+    if tree_is_partial(current) {
+        return Next::Done(Why::Incomplete);
+    }
     if screen_of(current) != screen_of(first) {
         // The tap led somewhere: go back to the first screen before the next tap.
         return if after_back { Next::Done(Why::Lost) } else { Next::Back };
@@ -250,7 +257,7 @@ pub fn next(plan: &Plan, first: &Value, current: &Value, app: &str, after_back: 
     if plan.taps >= MAX_TAPS {
         return Next::Done(Why::TapLimit);
     }
-    if tree_is_partial(first) || tree_is_partial(current) {
+    if tree_is_partial(first) {
         return Next::Done(Why::Incomplete);
     }
     let first_cands = candidates_with_duplicates(first);
@@ -443,6 +450,15 @@ mod tests {
         rep_plan.tried.insert(tap(&r1).0.into());
         let r2 = next(&rep_plan, &repeated, &repeated, "com.me.app", false);
         assert_eq!(tap(&r2).0, "Button \"Beta\" [com.me.app:id/row]");
+
+        // If Beta later becomes ineligible (e.g. gains a secret hint), Alpha's key stays on the
+        // repeated-ID fallback rather than flipping to `id:` and being tapped a second time.
+        let beta_ineligible = screen(vec![
+            with(node("Button", "Alpha", 100, 0), "resource_id", json!("com.me.app:id/row")),
+            with(with(node("Button", "Beta", 300, 0), "resource_id", json!("com.me.app:id/row")), "hint", json!("PIN")),
+        ]);
+        let after_alpha = Plan { tried: ["Button \"Alpha\" [com.me.app:id/row]".to_string()].into(), taps: 1 };
+        assert_eq!(next(&after_alpha, &repeated, &beta_ineligible, "com.me.app", false), Next::Done(Why::AllTried));
     }
 
     #[test]
@@ -452,9 +468,13 @@ mod tests {
         // Partial capture retains "Second"'s name so screen_of matches, but omits its bounds.
         let missing_bounds = screen(vec![node("Button", "First", 100, 0), with(node("Button", "Second", 300, 0), "bounds", Value::Null)]);
         assert_eq!(next(&plan, &first, &missing_bounds, "com.me.app", false), Next::Done(Why::Incomplete));
-        // Explicitly marked incomplete capture also stops as Incomplete rather than AllTried.
+        // Explicitly marked incomplete capture also stops as Incomplete rather than AllTried, even
+        // when it omitted a control so `screen_of` differs (must not return `Back`).
         let mut partial = first.clone();
         partial["incomplete"] = json!(true);
         assert_eq!(next(&plan, &first, &partial, "com.me.app", false), Next::Done(Why::Incomplete));
+        let mut partial_short = screen(vec![node("Button", "First", 100, 0)]);
+        partial_short["incomplete"] = json!(true);
+        assert_eq!(next(&plan, &first, &partial_short, "com.me.app", false), Next::Done(Why::Incomplete));
     }
 }

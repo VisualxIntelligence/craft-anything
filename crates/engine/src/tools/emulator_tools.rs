@@ -163,19 +163,26 @@ fn env(ctx: &Ctx<'_>) -> Environment {
     }
 }
 
+/// Result of one emulator poll pass: the rows read before any timeout, and whether the poll ended
+/// early before inspecting every emulator in `adb devices`.
+struct PollSnapshot {
+    rows: Vec<Running>,
+    partial: bool,
+}
+
 /// The emulators adb lists, each asked for its virtual device's name and whether it has booted.
 /// A device that doesn't answer keeps `None`s; only a failing `adb devices` is an error.
 fn running(adb: &Adb) -> Result<Vec<Running>, ToolError> {
-    Ok(running_until(adb, None, None)?.unwrap_or_default())
+    Ok(running_until(adb, None, None)?.map_or_else(Vec::new, |s| s.rows))
 }
 
 /// Like [`running`], but bounds every adb query against `deadline` (recomputing remaining budget
 /// before each call without rounding subsecond budgets up) and skips probing unrelated emulators
 /// once `focus_serial` is known. Returns `Ok(None)` if `deadline` expired before `adb devices`
-/// could even run, so callers do not overwrite a previously observed emulator with an empty list.
-/// When the deadline expires mid-device (e.g. after the name probe succeeds and before the boot
-/// probe runs), the observed device row and its name are retained with `booted: None`.
-fn running_until(adb: &Adb, deadline: Option<Instant>, focus_serial: Option<&str>) -> Result<Option<Vec<Running>>, ToolError> {
+/// could even run, and marks `PollSnapshot::partial` when the deadline expired before every
+/// listed emulator was inspected, so callers retain a previously observed emulator instead of
+/// clearing it.
+fn running_until(adb: &Adb, deadline: Option<Instant>, focus_serial: Option<&str>) -> Result<Option<PollSnapshot>, ToolError> {
     let scoped = |base: &Adb| -> Option<Adb> {
         let Some(dl) = deadline else { return Some(base.clone()) };
         let rem = dl.saturating_duration_since(Instant::now());
@@ -187,6 +194,7 @@ fn running_until(adb: &Adb, deadline: Option<Instant>, focus_serial: Option<&str
     };
     let Some(list_adb) = scoped(adb) else { return Ok(None) };
     let mut out = Vec::new();
+    let mut partial = false;
     for d in list_adb.devices()?.into_iter().filter(|d| emulator::is_emulator_serial(&d.serial)).take(64) {
         let online = d.is_online();
         let probe_this = focus_serial.is_none_or(|s| s == d.serial);
@@ -213,10 +221,27 @@ fn running_until(adb: &Adb, deadline: Option<Instant>, focus_serial: Option<&str
         };
         out.push(Running { serial: d.serial, state: d.state, name, booted });
         if timed_out {
+            partial = true;
             break;
         }
     }
-    Ok(Some(out))
+    Ok(Some(PollSnapshot { rows: out, partial }))
+}
+
+/// Update `prev` from one poll snapshot: a match replaces `prev`; a complete poll with no match
+/// clears `prev`; a partial poll that ended before reaching `prev` retains its serial and name
+/// while clearing `booted` so it is never reported as freshly booted.
+fn merge_poll(prev: Option<Running>, snap: &PollSnapshot, owned_serial: Option<&str>, name: &str) -> Option<Running> {
+    if let Some(found) = pick_ours(&snap.rows, owned_serial, name) {
+        return Some(found);
+    }
+    if !snap.partial {
+        return None;
+    }
+    prev.map(|mut r| {
+        r.booted = None;
+        r
+    })
 }
 
 /// The serials of the emulators this session started without a window (and hasn't stopped).
@@ -498,8 +523,8 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
             continue;
         }
         // adb may be restarting its server while the emulator registers; a failed look is tried again.
-        if let Ok(Some(now)) = running_until(&adb, Some(deadline), owned_serial.as_deref()) {
-            seen = pick_ours(&now, owned_serial.as_deref(), name);
+        if let Ok(Some(snap)) = running_until(&adb, Some(deadline), owned_serial.as_deref()) {
+            seen = merge_poll(seen, &snap, owned_serial.as_deref(), name);
             if let Some(r) = &seen {
                 ctx.report(
                     None,
@@ -838,6 +863,14 @@ mod tests {
         let matching_booted = Running { serial: "emulator-5556".into(), state: "device".into(), name: Some("Phone".into()), booted: Some(true) };
         assert!(is_ready(&matching_booted, "Phone"));
         assert_eq!(effective_booted(&matching_booted, "Phone"), Some(true));
+
+        // Partial poll ending before reaching a previously observed reused emulator retains its
+        // serial and name while clearing `booted`; a complete poll without it clears `seen`.
+        let partial_snap = PollSnapshot { rows: vec![seen("emulator-5554", "device", Some("Other"))], partial: true };
+        let kept = merge_poll(Some(matching_booted.clone()), &partial_snap, None, "Phone").unwrap();
+        assert_eq!((kept.serial.as_str(), kept.name.as_deref(), kept.booted), ("emulator-5556", Some("Phone"), None));
+        let full_snap = PollSnapshot { rows: vec![seen("emulator-5554", "device", Some("Other"))], partial: false };
+        assert!(merge_poll(Some(matching_booted), &full_snap, None, "Phone").is_none());
     }
 
     #[test]

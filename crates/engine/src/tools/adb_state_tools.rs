@@ -61,6 +61,11 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let stack = android_state::parse_activities(&text);
     let mut lims = Vec::new();
     let mut partial = false;
+    let activity_timed_out = text.contains("DUMP TIMEOUT") || out.stderr_text().contains("DUMP TIMEOUT");
+    if activity_timed_out {
+        partial = true;
+        lims.push(Limitation::new("activity_dump_timeout", "The device's activity listing timed out; the foreground activity may be missing."));
+    }
     if stack.tasks.is_empty() {
         lims.push(Limitation::new(
             "no_tasks_read",
@@ -148,7 +153,7 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         lims.push(Limitation::new("no_app", "No app was named and none is on screen, so no app's permissions were read."));
     }
 
-    let summary = format_summary(&stack, &app);
+    let summary = format_summary(&stack, &app, activity_timed_out);
     let mut coverage = Coverage::complete(stack.tasks.len() as u64);
     if partial {
         coverage.status = CoverageStatus::Partial;
@@ -162,7 +167,7 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     Ok(ToolOutput::evidence(e))
 }
 
-fn format_summary(stack: &android_state::ActivityStack, app: &Value) -> String {
+fn format_summary(stack: &android_state::ActivityStack, app: &Value, activity_timed_out: bool) -> String {
     match (&stack.resumed, app) {
         (Some(r), Value::Object(a)) => {
             let pkg = a.get("package").and_then(Value::as_str).unwrap_or_default();
@@ -181,6 +186,7 @@ fn format_summary(stack: &android_state::ActivityStack, app: &Value) -> String {
             format!("{} is on screen; {} task(s). {pkg}: {running}, {perms_text}.", r.class, stack.tasks.len())
         }
         (Some(r), _) => format!("{} is on screen; {} task(s).", r.class, stack.tasks.len()),
+        (None, _) if activity_timed_out => format!("Foreground activity unknown (activity listing timed out); {} task(s).", stack.tasks.len()),
         (None, _) => format!("No activity is on screen; {} task(s).", stack.tasks.len()),
     }
 }
@@ -245,7 +251,7 @@ mod tests {
             "granted_count": null,
             "observed_granted_count": 0,
         });
-        let s1 = format_summary(&stack, &incomplete_zero);
+        let s1 = format_summary(&stack, &incomplete_zero, false);
         assert!(s1.contains("permissions unknown"), "{s1}");
         assert!(!s1.contains("0 permission(s) granted"), "{s1}");
 
@@ -255,7 +261,7 @@ mod tests {
             "granted_count": null,
             "observed_granted_count": 2,
         });
-        let s2 = format_summary(&stack, &incomplete_partial);
+        let s2 = format_summary(&stack, &incomplete_partial, false);
         assert!(s2.contains("at least 2 permission(s) granted"), "{s2}");
 
         let complete = json!({
@@ -264,7 +270,13 @@ mod tests {
             "granted_count": 0,
             "observed_granted_count": 0,
         });
-        let s3 = format_summary(&stack, &complete);
+        let s3 = format_summary(&stack, &complete, false);
         assert!(s3.contains("0 permission(s) granted"), "{s3}");
+
+        let no_resumed = android_state::ActivityStack::default();
+        let timed_out_summary = format_summary(&no_resumed, &Value::Null, true);
+        assert!(timed_out_summary.contains("Foreground activity unknown"), "{timed_out_summary}");
+        assert!(!timed_out_summary.contains("No activity is on screen"), "{timed_out_summary}");
+        assert!(format_summary(&no_resumed, &Value::Null, false).contains("No activity is on screen"));
     }
 }
