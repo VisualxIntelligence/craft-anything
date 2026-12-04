@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::Duration;
@@ -834,6 +834,9 @@ pub struct StreamParser {
     /// The stream line that ended the turn ([`Self::saw_result`]), as printed: an empty turn's log
     /// keeps it, and not the rest of the stream, which may echo the person's message (#2431).
     pub result_line: Option<String>,
+    /// Errors this turn's stderr already sent: an agent that prints the same diagnostic on every
+    /// line would otherwise fill the feed with copies of one card.
+    stderr_errors: std::collections::HashSet<String>,
 }
 
 fn short_tool(name: &str) -> String {
@@ -885,7 +888,20 @@ impl StreamParser {
             did_work: false,
             said_error: false,
             result_line: None,
+            stderr_errors: std::collections::HashSet::new(),
         }
+    }
+
+    /// Events for one stderr line, each distinct error sent once per turn.
+    pub fn stderr_line(&mut self, line: &str) -> Vec<AgentEvent> {
+        let adapter = self.adapter.clone();
+        let mut events = adapter.parse_stderr(self, line);
+        self.note(&events);
+        events.retain(|e| match e {
+            AgentEvent::Error { message, .. } => self.stderr_errors.insert(message.clone()),
+            _ => true,
+        });
+        events
     }
 
     /// Keep what `events`, parsed from this run's output, say about the turn (see
@@ -1276,6 +1292,20 @@ fn nothing_done(backend: &str) -> AgentEvent {
 /// builder turn, since a hung hook alone never touches stdout again to reset it).
 const RESULT_GRACE: Duration = Duration::from_secs(5);
 
+/// Most stderr lines one turn shows in the feed: a long stack trace would fill it otherwise. The
+/// process keeps its own capped copy for the error message either way.
+const STDERR_LINES_SHOWN: usize = 200;
+
+/// What the feed shows for a turn's `n`th non-empty stderr line, counting from 0: the line itself
+/// up to the cap, one note when the cap is reached, then nothing.
+fn stderr_output(n: usize, line: &str) -> Option<AgentEvent> {
+    match n.cmp(&STDERR_LINES_SHOWN) {
+        std::cmp::Ordering::Less => Some(AgentEvent::Output { text: line.to_string() }),
+        std::cmp::Ordering::Equal => Some(AgentEvent::Output { text: "(The agent printed more; the rest isn't shown here.)".to_string() }),
+        std::cmp::Ordering::Greater => None,
+    }
+}
+
 /// One message as one run of the agent's program (here or over SSH), its events sent on `tx`
 /// as they come. Returns the `TurnDone` that ends the turn, whatever happened, for the caller to
 /// send once the conversation can take the next message. The session it reports is kept for the
@@ -1464,6 +1494,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     let parser = Arc::new(Mutex::new(StreamParser::new(adapter.clone())));
     let (p2, tx2, tx_err, lost2, failure2) = (parser.clone(), tx.clone(), tx.clone(), lost.clone(), failure.clone());
     let (stderr_parser, stderr_lost) = (parser.clone(), lost.clone());
+    let stderr_shown = AtomicUsize::new(0);
     let failed_tools = Arc::new(AtomicBool::new(false));
     let (failed_tools2, failed_tools3) = (failed_tools.clone(), failed_tools.clone());
     let stop2 = stop.clone();
@@ -1521,9 +1552,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
         })
         .on_stderr_line(move |l| {
             let mut p = stderr_parser.lock().unwrap_or_else(PoisonError::into_inner);
-            let adapter = p.adapter.clone();
-            let events = adapter.parse_stderr(&mut p, l);
-            p.note(&events);
+            let events = p.stderr_line(l);
             if p.session_missing {
                 stderr_lost.store(true, Ordering::SeqCst);
             }
@@ -1531,8 +1560,10 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
             for event in events {
                 let _ = tx_err.send(event);
             }
-            if !l.trim().is_empty() {
-                let _ = tx_err.send(AgentEvent::Output { text: l.to_string() });
+            if !l.trim().is_empty()
+                && let Some(event) = stderr_output(stderr_shown.fetch_add(1, Ordering::SeqCst), l)
+            {
+                let _ = tx_err.send(event);
             }
         })
         .remediation(format!("Install {}, or choose its program in Settings → AI.", display_for(&agent)));
@@ -1847,6 +1878,35 @@ impl Drop for CliConversation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A long stack on stderr (ZCode prints one per failure) shows its start and one note, not
+    /// every line, so the feed stays readable.
+    #[test]
+    fn a_turns_stderr_shows_its_start_and_one_note_in_the_feed() {
+        let lines: Vec<String> = (0..STDERR_LINES_SHOWN * 3).map(|i| format!("    at frame {i}")).collect();
+        let shown: Vec<String> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(n, l)| match stderr_output(n, l) {
+                Some(AgentEvent::Output { text }) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown[..STDERR_LINES_SHOWN], lines[..STDERR_LINES_SHOWN], "the start is kept, in order");
+        assert_eq!(shown.len(), STDERR_LINES_SHOWN + 1, "then exactly one note");
+        assert!(!lines.contains(&shown[STDERR_LINES_SHOWN]), "the last line shown is the note, not a dropped line");
+    }
+
+    /// An agent that repeats one diagnostic on every stderr line (ZCode's "no model yet") shows
+    /// one error card for the turn, not one per line.
+    #[test]
+    fn a_repeated_stderr_diagnostic_shows_once_per_turn() {
+        let mut p = StreamParser::new(Arc::new(adapters::ZCode::new()));
+        let line = "Error: Select a model before sending a message";
+        let errors = (0..STDERR_LINES_SHOWN * 3).flat_map(|_| p.stderr_line(line)).filter(|e| matches!(e, AgentEvent::Error { .. })).count();
+        assert_eq!(errors, 1);
+        assert!(p.said_error, "the turn still knows it went wrong");
+    }
 
     /// #721: Codex's desktop app keeps its CLI in `bin/<build>/codex.exe` and moves it on every
     /// update; a backend set to the old path kept failing on a file that was gone.
