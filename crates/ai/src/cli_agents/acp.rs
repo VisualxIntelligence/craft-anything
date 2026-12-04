@@ -641,6 +641,11 @@ struct Shared {
     core: AcpCore,
     stdin: Option<ChildStdin>,
     stderr: VecDeque<String>,
+    /// Non-empty stderr lines this turn has shown in the feed; one process serves the whole chat,
+    /// so each prompt starts the count again. Best effort: stderr has its own reader and its lines
+    /// carry no turn, so lines the last turn printed that are read after the next prompt is sent
+    /// count against the new turn, which can then show fewer of its own before the note.
+    stderr_shown: usize,
     approver: Option<Approver>,
 }
 
@@ -877,7 +882,7 @@ impl AcpConversation {
         if self.approver.is_some() {
             core = core.deciding();
         }
-        *self.lock() = Some(Shared { core, stdin: None, stderr: VecDeque::new(), approver: self.approver.clone() });
+        *self.lock() = Some(Shared { core, stdin: None, stderr: VecDeque::new(), stderr_shown: 0, approver: self.approver.clone() });
         let (shared, tx, busy) = (self.shared.clone(), self.tx.clone(), self.busy.clone());
         let shared_err = self.shared.clone();
         let tx_err = tx.clone();
@@ -901,15 +906,21 @@ impl AcpConversation {
                 }
             })
             .on_stderr_line(move |l| {
-                if !l.trim().is_empty() {
-                    let _ = tx_err.send(AgentEvent::Output { text: l.to_string() });
-                }
                 let mut g = shared_err.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut shown = None;
                 if let Some(s) = g.as_mut() {
                     if s.stderr.len() >= 20 {
                         s.stderr.pop_front();
                     }
                     s.stderr.push_back(l.to_string());
+                    if !l.trim().is_empty() {
+                        shown = super::stderr_output(s.stderr_shown, l);
+                        s.stderr_shown = s.stderr_shown.saturating_add(1);
+                    }
+                }
+                drop(g);
+                if let Some(event) = shown {
+                    let _ = tx_err.send(event);
                 }
             })
             .label(name.clone())
@@ -944,6 +955,9 @@ impl AcpConversation {
             return;
         }
         self.failure = None;
+        if let Some(s) = self.lock().as_mut() {
+            s.stderr_shown = 0;
+        }
         let running = self.proc.as_mut().is_some_and(|p| !p.is_finished());
         if !running {
             let _ = self.tx.send(AgentEvent::Status { text: format!("Starting {}…", display_for(&self.agent)) });
@@ -1363,6 +1377,63 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
     fn acp_retry_preserves_the_request_when_recovery_starts_a_new_session() {
         for recovery in ["missing", "unsupported"] {
             assert_eq!(prompt_after_interrupted_acp_turn(recovery), "P:Build the requested blue header.", "{recovery}");
+        }
+    }
+
+    /// One ACP process serves the whole chat: each turn's long stderr shows its start and a note,
+    /// not every line, and the next turn's stderr is shown again rather than counted with the last.
+    /// The test lets each turn's stderr drain before the next prompt; without that, the split
+    /// between turns is best effort (see `Shared::stderr_shown`).
+    #[cfg(unix)]
+    #[test]
+    fn each_acp_turn_shows_the_start_of_its_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("acp-agent");
+        let script = r#"#!/bin/sh
+IFS= read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+IFS= read -r new
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}'
+for turn in 1 2; do
+    IFS= read -r prompt
+    i=0
+    while [ $i -lt "$1" ]; do echo "turn$turn line $i" >&2; i=$((i+1)); done
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' $((turn+2))
+done
+"#;
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let printed = super::super::STDERR_LINES_SHOWN * 3;
+        let mcp = McpCommand { command: "craft-anything-cli".into(), args: vec!["mcp".into()], notes: None };
+        let mut c = AcpConversation::new("Scripted ACP", "gemini-cli", program.display().to_string(), vec![printed.to_string()], dir.path().into(), mcp, None);
+        let outputs = |events: Vec<AgentEvent>| {
+            events.into_iter().filter_map(|e| match e {
+                AgentEvent::Output { text } => Some(text),
+                _ => None,
+            })
+        };
+        let shown_lines = super::super::STDERR_LINES_SHOWN;
+        for turn in ["turn1", "turn2"] {
+            c.send(turn);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let (mut shown, mut done, mut quiet_since) = (Vec::new(), false, std::time::Instant::now());
+            // stderr has its own reader: wait past TurnDone until it goes quiet, so this turn's
+            // lines are all counted before the next prompt starts the count again.
+            while !done || quiet_since.elapsed() < Duration::from_millis(300) {
+                assert!(std::time::Instant::now() < deadline, "{turn} didn't finish");
+                let events = c.poll();
+                if !events.is_empty() {
+                    quiet_since = std::time::Instant::now();
+                }
+                done |= events.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. }));
+                shown.extend(outputs(events));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let start: Vec<String> = (0..shown_lines).map(|i| format!("{turn} line {i}")).collect();
+            assert_eq!(shown[..shown_lines.min(shown.len())], start[..], "{turn} keeps the first lines, in order");
+            assert_eq!(shown.len(), shown_lines + 1, "{turn} adds exactly one note");
+            assert!(!shown[shown_lines].starts_with(turn), "{turn}'s last entry is the note");
         }
     }
 
