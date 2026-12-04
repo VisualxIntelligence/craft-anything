@@ -1251,16 +1251,19 @@ impl Drop for StagedApk {
     }
 }
 
-/// Copy `src` into a fresh file inside `dir` while computing the SHA-256 of the copied bytes.
-fn stage_apk_copy(src: &std::path::Path, dir: &std::path::Path) -> Result<StagedApk, ToolError> {
+/// Copy `src` into a fresh file inside `dir` while computing the SHA-256 of the copied bytes,
+/// checking `cancel` between chunks so cancellation stops staging and removes the partial copy.
+fn stage_apk_copy(src: &std::path::Path, dir: &std::path::Path, cancel: &crate::CancelToken) -> Result<StagedApk, ToolError> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    cancel.check()?;
     std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
     let mut reader = std::fs::File::open(src).map_err(|e| ToolError::io(src.display(), e))?;
     let pid = std::process::id();
-    let (path, mut writer) = loop {
+    let (staged, mut writer) = loop {
+        cancel.check()?;
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let candidate = dir.join(format!("install-{pid}-{n}.apk"));
         let mut opts = std::fs::OpenOptions::new();
@@ -1271,15 +1274,18 @@ fn stage_apk_copy(src: &std::path::Path, dir: &std::path::Path) -> Result<Staged
             opts.mode(0o600);
         }
         match opts.open(&candidate) {
-            Ok(f) => break (candidate, f),
+            // Bind `staged` before `writer` so on any early return (including cancellation),
+            // `writer` closes the handle before `StagedApk::drop` removes the partial file.
+            Ok(f) => break (StagedApk { path: candidate, sha256: String::new() }, f),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(ToolError::io(candidate.display(), e)),
         }
     };
-    let mut staged = StagedApk { path, sha256: String::new() };
+    let mut staged = staged;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
+        cancel.check()?;
         let n = reader.read(&mut buf).map_err(|e| ToolError::io(src.display(), e))?;
         if n == 0 {
             break;
@@ -1354,7 +1360,7 @@ fn adb_app_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
         return Err(ToolError::invalid(format!("{} is not a file", apk.display())));
     }
     let adb = adb_for(ctx)?;
-    let staged = stage_apk_copy(&apk, &ctx.session.config_dir().join("tmp"))?;
+    let staged = stage_apk_copy(&apk, &ctx.session.config_dir().join("tmp"), &ctx.cancel)?;
     let before = list_third_party_packages(&adb, serial);
     let combined = install_apk(&adb, serial, &staged.path, p.replace)?;
     // Establish an install-correlated package identity permitted in Clean Room mode: match any
@@ -1794,12 +1800,18 @@ mod tests {
         assert_eq!(parse_sha256sum_hex("not-a-hash /data/app/base.apk\n"), None);
         let f = craft_anything_testkit::temp_file("apk-digest.bin", b"opaque apk payload");
         let tmp = tempfile::tempdir().unwrap();
-        let staged = stage_apk_copy(&f, tmp.path()).unwrap();
+        let cancel = crate::CancelToken::default();
+        let staged = stage_apk_copy(&f, tmp.path(), &cancel).unwrap();
         assert_eq!(staged.sha256.len(), 64);
         assert_eq!(staged.sha256, craft_anything_evidence::sha256_hex(b"opaque apk payload"));
         let staged_path = staged.path.clone();
         assert!(staged_path.is_file());
         drop(staged);
         assert!(!staged_path.exists(), "staged APK copy is cleaned up on drop");
+
+        cancel.cancel();
+        let err = stage_apk_copy(&f, tmp.path(), &cancel).err().unwrap();
+        assert_eq!(err.code, ErrorCode::Cancelled);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "cancelled staging leaves no partial copy");
     }
 }

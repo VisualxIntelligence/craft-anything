@@ -135,12 +135,13 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             .collect();
         let granted: std::collections::BTreeSet<&str> = perms.held.iter().filter(|x| x.granted == Some(true)).map(|x| x.name.as_str()).collect();
         let granted_count = permissions_complete.then_some(granted.len());
+        let on_screen = if stack.resumed.is_none() && activity_timed_out { None } else { Some(stack.resumed.as_ref().is_some_and(|r| r.package == pkg)) };
         app = json!({
             "package": pkg,
             "installed": installed,
             "running": running,
             "pids": pids,
-            "on_screen": stack.resumed.as_ref().is_some_and(|r| r.package == pkg),
+            "on_screen": on_screen,
             "tasks": stack.tasks_of(pkg).map(|t| t.id).collect::<Vec<_>>(),
             "requested_permissions": perms.requested,
             "held_permissions": perms.held,
@@ -149,6 +150,11 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "observed_granted_count": granted.len(),
             "runtime_denied": runtime_denied,
         });
+    } else if activity_timed_out {
+        lims.push(Limitation::new(
+            "no_app",
+            "No app was named and the activity listing timed out before identifying the foreground app, so the default package could not be determined.",
+        ));
     } else {
         lims.push(Limitation::new("no_app", "No app was named and none is on screen, so no app's permissions were read."));
     }

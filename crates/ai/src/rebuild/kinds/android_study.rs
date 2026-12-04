@@ -191,7 +191,15 @@ fn write_promotion_intent(intent: &Path) -> Result<(), std::io::Error> {
     use std::io::Write;
     let mut f = std::fs::File::create(intent)?;
     f.write_all(b"promoting\n")?;
-    f.sync_all()
+    f.sync_all()?;
+    // Persist the new directory entry, not only the file, before any rename.
+    #[cfg(unix)]
+    {
+        if let Some(dir) = intent.parent() {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+    }
+    Ok(())
 }
 
 /// Recover an interrupted promotion or finish cleaning up a committed `.prev` backup using the
@@ -528,13 +536,17 @@ fn walk_launched(io: &mut dyn Study, s: &Setup, serial: &str, package: &str, wal
             Next::Done(why) => break End::Planner(why),
         };
         let more = json!({"serial": serial, "output_directory": new.display().to_string(), "steps": [step], "append": true});
-        if let Err(e) = soft(io.call("adb_walkthrough_record", more))? {
-            if is_tap {
-                refused_tap = true;
+        let append_res = match soft(io.call("adb_walkthrough_record", more))? {
+            Ok(v) => v,
+            Err(e) => {
+                if is_tap {
+                    refused_tap = true;
+                }
+                break End::Failed(e.message);
             }
-            break End::Failed(e.message);
-        }
-        if is_tap {
+        };
+        let append_stopped = append_res.get("stopped").is_some_and(|v| !v.is_null()) || append_res.get("complete").and_then(Value::as_bool) == Some(false);
+        if is_tap && !append_stopped {
             plan.taps = plan.taps.saturating_add(1);
         }
     };
@@ -904,6 +916,42 @@ mod tests {
         let section = walk_original(&mut p, &s).unwrap().unwrap();
         assert!(section.contains("hadn't finished booting"), "{section}");
         assert!(!p.0.tools().iter().any(|t| t == "adb_app_install"), "must not install onto unbooted emulator");
+    }
+
+    #[test]
+    fn stopped_tap_append_is_not_counted_in_recorded_taps() {
+        let d = tempfile::tempdir().unwrap();
+        let s = setup(&d, "notes.apk");
+        struct StopOnSecondAppend(Phone, RefCell<usize>);
+        impl Study for StopOnSecondAppend {
+            fn call(&self, tool: &str, params: Value) -> Result<Value, ToolError> {
+                if tool == "adb_walkthrough_record" && params["append"] == true {
+                    *self.1.borrow_mut() += 1;
+                    if *self.1.borrow() == 2 {
+                        // Simulate `adb_walkthrough_record` returning Ok with `complete: false` and `stopped`.
+                        let dir = PathBuf::from(params["output_directory"].as_str().unwrap());
+                        let mut doc: Value = serde_json::from_slice(&std::fs::read(dir.join("walkthrough.json")).unwrap()).unwrap();
+                        doc["complete"] = json!(false);
+                        doc["stopped"] = json!({"at_step": 1, "reason": "device refused tap"});
+                        std::fs::write(dir.join("walkthrough.json"), serde_json::to_vec(&doc).unwrap()).unwrap();
+                        return Ok(json!({"complete": false, "stopped": {"at_step": 1, "reason": "device refused tap"}}));
+                    }
+                }
+                self.0.call(tool, params)
+            }
+            fn say(&mut self, text: &str) -> Result<(), ToolError> {
+                self.0.say(text)
+            }
+            fn stop(&self) -> Result<(), ToolError> {
+                Ok(())
+            }
+            fn wait(&self, _d: Duration) -> Result<(), ToolError> {
+                Ok(())
+            }
+        }
+        let mut p = StopOnSecondAppend(phone(), RefCell::new(0));
+        let section = walk_original(&mut p, &s).unwrap().unwrap();
+        assert!(section.contains("1 tap(s)"), "stopped tap append must not increment tap count: {section}");
     }
 
     #[test]

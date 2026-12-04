@@ -285,25 +285,36 @@ struct Walk {
     secret_active: bool,
 }
 
+/// Continuity fingerprint for one actionable control on a screen.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ControlSig {
+    name: String,
+    enabled: bool,
+    checked: Option<bool>,
+    bounds: Option<[i32; 4]>,
+}
+
 /// Expected screen state at the end of a saved walkthrough before appending new steps.
 struct AppendCheck {
     package: Option<String>,
-    /// Sorted `(control_name_with_id, enabled, bounds)` for every actionable control on the saved screen.
-    controls: Vec<(String, bool, Option<[i32; 4]>)>,
+    /// Sorted continuity signatures for every actionable control on the saved screen.
+    controls: Vec<ControlSig>,
 }
 
-/// Sorted list of `(name_with_id, enabled, bounds)` for every actionable control in `tree`, so
-/// append continuity detects control changes, enabled-state changes, and moved or swapped controls
-/// before sending input.
-fn control_layout_signature(tree: &Value) -> Vec<(String, bool, Option<[i32; 4]>)> {
-    let mut out: Vec<(String, bool, Option<[i32; 4]>)> = acted_on(tree, true)
+/// Sorted list of continuity signatures for every actionable control in `tree`, so append
+/// continuity detects control changes, enabled/checked-state changes, and moved or swapped
+/// controls before sending input.
+fn control_layout_signature(tree: &Value) -> Vec<ControlSig> {
+    let mut out: Vec<ControlSig> = acted_on(tree, true)
         .map(|(name, n)| {
             let enabled = n.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            let checkable = n.get("checkable").and_then(Value::as_bool).unwrap_or(false);
+            let checked = checkable.then(|| n.get("checked").and_then(Value::as_bool).unwrap_or(false));
             let bounds = n.get("bounds").and_then(|b| {
                 let edge = |k: &str| b.get(k).and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok());
                 Some([edge("left")?, edge("top")?, edge("right")?, edge("bottom")?])
             });
-            (name, enabled, bounds)
+            ControlSig { name, enabled, checked, bounds }
         })
         .collect();
     out.sort();
@@ -1407,6 +1418,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(verify_append_screen(&expected, &toggled).unwrap_err().code, ErrorCode::BadInput);
+
+        // Changed checked state on an enabled switch: rejected; identical switch state passes.
+        let switch_on = android_ui::parse(
+            "<hierarchy>\
+                <node class=\"android.widget.Switch\" package=\"com.me.app\" resource-id=\"com.me.app:id/dark\" text=\"Dark\" clickable=\"true\" checkable=\"true\" checked=\"true\" enabled=\"true\" bounds=\"[0,100][200,200]\" />\
+            </hierarchy>",
+        )
+        .unwrap();
+        let switch_off = android_ui::parse(
+            "<hierarchy>\
+                <node class=\"android.widget.Switch\" package=\"com.me.app\" resource-id=\"com.me.app:id/dark\" text=\"Dark\" clickable=\"true\" checkable=\"true\" checked=\"false\" enabled=\"true\" bounds=\"[0,100][200,200]\" />\
+            </hierarchy>",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("step-00.json"), serde_json::to_vec(&switch_on).unwrap()).unwrap();
+        let expected_switch = load_append_check(dir.path(), &doc).unwrap();
+        assert!(verify_append_screen(&expected_switch, &switch_on).is_ok());
+        assert_eq!(verify_append_screen(&expected_switch, &switch_off).unwrap_err().code, ErrorCode::BadInput);
 
         // An incomplete saved tree is refused in load_append_check before comparing controls.
         let mut partial_saved = serde_json::to_value(&saved).unwrap();
