@@ -1,0 +1,31 @@
+//! One integration-test executable avoids linking the same dependencies for every feature.
+
+mod app_graph_edge_cap;
+mod bundle_numeric_identity_edges;
+mod compare_exclusive_tiers;
+mod compare_vendor_versions;
+mod gitignore_pattern_rules;
+mod har_request_mime;
+mod har_secret_encodings;
+mod har_transfer_sizes;
+mod indexed_sourcemap_content_counts;
+mod indexed_sourcemap_trace;
+mod js_app_typescript_resolution;
+mod js_ledger_storage_and_bindings;
+mod module_role_queue;
+mod regression_har_body_bytes;
+mod regression_har_date_paths;
+mod regression_har_encoded_keys;
+mod regression_har_metadata;
+mod regression_har_normalized_metadata;
+mod regression_standin_deduplicated_budget;
+mod regression_standin_header_capacity;
+mod regression_standin_legacy_queries;
+mod regression_standin_redacted_budget;
+mod regression_standin_sample_metadata;
+mod source_bundle_compare_rows;
+mod source_map_inventory_bounds;
+mod web_scripts_layout_collisions;
+mod web_scripts_trailing_dots;
+mod webpack_loader_binding_edges;
+mod worker_role_boundaries;
