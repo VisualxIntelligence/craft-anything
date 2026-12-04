@@ -854,8 +854,9 @@ pub fn decode_picture(bytes: &[u8]) -> Result<Image, ToolError> {
     Ok(Image { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() })
 }
 
-/// Decode a PNG to 8-bit RGBA, refusing anything whose working set would exceed the budget.
-pub fn decode_png(bytes: &[u8]) -> Result<Image, ToolError> {
+/// Validate PNG headers and decode the first frame under the pixel working-set budget, returning
+/// the decoded frame metadata and raw pixel buffer without converting to RGBA.
+fn decode_png_frame(bytes: &[u8]) -> Result<(png::OutputInfo, Vec<u8>), ToolError> {
     let (w, h) = png_dimensions(bytes)?;
     if (w as u64).saturating_mul(h as u64).saturating_mul(4) > MAX_PIXELS_WORKING_SET {
         return Err(ToolError::new(ErrorCode::OverLimit, format!("the image is too large to decode ({w}×{h})")));
@@ -865,6 +866,18 @@ pub fn decode_png(bytes: &[u8]) -> Result<Image, ToolError> {
     let mut reader = decoder.read_info().map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("not a readable PNG: {e}")))?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let frame = reader.next_frame(&mut buf).map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("could not decode the PNG: {e}")))?;
+    Ok((frame, buf))
+}
+
+/// Verify that `bytes` holds a complete, decodable PNG within the pixel budget without allocating
+/// an RGBA image or converting pixels.
+pub fn validate_png(bytes: &[u8]) -> Result<(), ToolError> {
+    decode_png_frame(bytes).map(|_| ())
+}
+
+/// Decode a PNG to 8-bit RGBA, refusing anything whose working set would exceed the budget.
+pub fn decode_png(bytes: &[u8]) -> Result<Image, ToolError> {
+    let (frame, buf) = decode_png_frame(bytes)?;
     let channels = frame.color_type.samples();
     let (fw, fh) = (frame.width, frame.height);
     let pixels = (fw as usize).saturating_mul(fh as usize);

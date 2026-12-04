@@ -5,21 +5,27 @@
 //! on the rebuild.
 //!
 //! Everything here watches from outside, as a person using the app would: the package name comes
-//! from the device's app list before and after the install in Clean room (Deep mode reads the
-//! manifest), and only the walk's own captures are read. A walk the person recorded (one without
-//! `by: study`) is never replaced. Every reason not to walk is said in the feed and in the notes,
-//! and never fails the study.
+//! from `adb_app_install`'s install-correlated APK digest verification in Clean room (Deep mode
+//! reads the manifest), and only the walk's own captures are read. A walk the person recorded (one
+//! without `by: study`) is never replaced. Every reason not to walk is said in the feed and in the
+//! notes, and never fails the study.
 
 use super::android::{ORIGINAL_WALK, is_package};
 use super::*;
 use crate::rebuild::output::apk_package;
 use craft_anything_engines::android_walk::{self, MAX_TAPS, Next, Plan, Why};
-use std::collections::BTreeSet;
 
 /// Where the study records before the walk replaces capture/android-walkthrough/.
 pub const NEW_WALK: &str = "android-walkthrough-new";
 /// What the study writes as the walk's `by`, so a later study knows the walk is its own.
 pub const BY_STUDY: &str = "study";
+/// Sidecar recording the study's own completion outcome, separate from `walkthrough.json`'s
+/// recorder `complete` flag (which governs `adb_walkthrough_record` appends).
+const STUDY_OUTCOME_FILE: &str = "study-outcome.json";
+/// Sibling marker written immediately after a promotion succeeds (`new` renamed into `walk`),
+/// distinguishing a post-promotion backup whose cleanup failed from a recovery backup that still
+/// needs to be restored or preserved.
+const PROMOTED_BACKUP_MARKER: &str = "android-walkthrough.prev.promoted";
 /// How long the app is given after it starts before its first screen is recorded.
 const LAUNCH_SETTLE: Duration = Duration::from_secs(6);
 /// The most time a walk takes, looked at between its steps.
@@ -153,19 +159,142 @@ fn study_device(devices: &Value) -> Device {
     }
 }
 
-/// The one package the install added, from the device's app list before and after it; `None`
-/// when it added none (it was there already) or several (something else was installed meanwhile).
-pub(super) fn new_package(before: &BTreeSet<String>, after: &BTreeSet<String>) -> Option<String> {
-    let mut added = after.difference(before);
-    match (added.next(), added.next()) {
-        (Some(one), None) => Some(one.clone()),
-        _ => None,
+/// Structured backup/promotion error so callers and tests can branch on the exact failure kind
+/// rather than parsing opaque messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BackupErrorKind {
+    RestoreFailed(std::io::ErrorKind),
+    StaleCleanupFailed(std::io::ErrorKind),
+    UncommittedBackupPresent,
+    MoveAsideFailed(std::io::ErrorKind),
+    PromoteFailed { promote: std::io::ErrorKind, restore: Option<std::io::ErrorKind> },
+    PostPromoteCleanupFailed(std::io::ErrorKind),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BackupError {
+    kind: BackupErrorKind,
+    message: String,
+}
+
+impl BackupError {
+    fn new(kind: BackupErrorKind, message: String) -> Self {
+        Self { kind, message }
     }
 }
 
-fn apps(io: &dyn Study, serial: &str) -> Result<Result<BTreeSet<String>, ToolError>, ToolError> {
-    Ok(soft(io.call("adb_apps_list", json!({"serial": serial, "scope": "third_party"})))?
-        .map(|r| r.get("packages").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()))
+/// Recover an interrupted promotion or retry cleanup of a previously committed `.prev` backup
+/// before starting a new study walk. Never deletes a backup that still needs recovery.
+fn prepare_walk_backup(walk: &Path, backup: &Path, stale_marker: &Path) -> Result<(), BackupError> {
+    if !walk.exists() && backup.exists() {
+        if let Err(e) = std::fs::rename(backup, walk) {
+            return Err(BackupError::new(
+                BackupErrorKind::RestoreFailed(e.kind()),
+                format!(
+                    "An earlier study's walk backup in capture/{ORIGINAL_WALK}.prev/ couldn't be restored to capture/{ORIGINAL_WALK}/ ({:?}: {e}); leaving the backup in place so it is not lost.",
+                    e.kind()
+                ),
+            ));
+        }
+        let _ = std::fs::remove_file(stale_marker);
+        return Ok(());
+    }
+    if walk.exists() && backup.exists() && stale_marker.exists() {
+        if let Err(e) = std::fs::remove_dir_all(backup) {
+            return Err(BackupError::new(
+                BackupErrorKind::StaleCleanupFailed(e.kind()),
+                format!(
+                    "An obsolete post-promotion backup in capture/{ORIGINAL_WALK}.prev/ still couldn't be removed ({:?}: {e}), so the original wasn't walked.",
+                    e.kind()
+                ),
+            ));
+        }
+        let _ = std::fs::remove_file(stale_marker);
+        return Ok(());
+    }
+    if !backup.exists() && stale_marker.exists() {
+        let _ = std::fs::remove_file(stale_marker);
+    }
+    Ok(())
+}
+
+/// Promote `new` into `walk` recoverably, preserving any recovery backup and distinguishing a
+/// post-promotion cleanup failure (`Ok(Some(BackupError))`) from a promotion failure (`Err`).
+fn promote_walk(walk: &Path, new: &Path, backup: &Path, stale_marker: &Path, had_old: bool) -> Result<Option<BackupError>, BackupError> {
+    if backup.exists() {
+        if walk.exists() && stale_marker.exists() {
+            if let Err(e) = std::fs::remove_dir_all(backup) {
+                return Err(BackupError::new(
+                    BackupErrorKind::StaleCleanupFailed(e.kind()),
+                    format!(
+                        "An obsolete post-promotion backup in capture/{ORIGINAL_WALK}.prev/ couldn't be removed ({:?}: {e}); the new walk is in capture/{NEW_WALK}/.",
+                        e.kind()
+                    ),
+                ));
+            }
+            let _ = std::fs::remove_file(stale_marker);
+        } else {
+            return Err(BackupError::new(
+                BackupErrorKind::UncommittedBackupPresent,
+                format!(
+                    "An earlier walk backup already exists at capture/{ORIGINAL_WALK}.prev/ without a post-promotion marker; preserving it instead of replacing capture/{ORIGINAL_WALK}/ (the new walk is in capture/{NEW_WALK}/)."
+                ),
+            ));
+        }
+    }
+    if had_old && let Err(e) = std::fs::rename(walk, backup) {
+        return Err(BackupError::new(
+            BackupErrorKind::MoveAsideFailed(e.kind()),
+            format!(
+                "The earlier study's walk in capture/{ORIGINAL_WALK}/ couldn't be moved aside ({:?}: {e}); the new one is in capture/{NEW_WALK}/.",
+                e.kind()
+            ),
+        ));
+    }
+    if let Err(e) = std::fs::rename(new, walk) {
+        if had_old && let Err(restore_err) = std::fs::rename(backup, walk) {
+            return Err(BackupError::new(
+                BackupErrorKind::PromoteFailed { promote: e.kind(), restore: Some(restore_err.kind()) },
+                format!(
+                    "The walk couldn't be moved into capture/{ORIGINAL_WALK}/ ({:?}: {e}) and restoring the previous baseline also failed ({:?}: {restore_err}); the previous baseline remains in capture/{ORIGINAL_WALK}.prev/ and the new walk is in capture/{NEW_WALK}/.",
+                    e.kind(),
+                    restore_err.kind()
+                ),
+            ));
+        }
+        return Err(BackupError::new(
+            BackupErrorKind::PromoteFailed { promote: e.kind(), restore: None },
+            format!("The walk couldn't be moved into capture/{ORIGINAL_WALK}/ ({:?}: {e}); it is in capture/{NEW_WALK}/.", e.kind()),
+        ));
+    }
+    if had_old {
+        // Mark the backup as post-promotion BEFORE attempting removal so a transient cleanup error
+        // can be retried on the next study run without ever risking a recovery backup.
+        let _ = std::fs::write(stale_marker, b"promoted\n");
+        if let Err(e) = std::fs::remove_dir_all(backup) {
+            return Ok(Some(BackupError::new(
+                BackupErrorKind::PostPromoteCleanupFailed(e.kind()),
+                format!(
+                    "Cleaning up the obsolete backup in capture/{ORIGINAL_WALK}.prev/ failed ({:?}: {e}); the next study run will retry removing it.",
+                    e.kind()
+                ),
+            )));
+        }
+        let _ = std::fs::remove_file(stale_marker);
+    }
+    Ok(None)
+}
+
+/// Persist the study's own completion outcome separately from `walkthrough.json`'s recorder flag.
+fn write_study_outcome(dir: &Path, complete: bool, ended_because: &str) -> Result<(), std::io::Error> {
+    let bytes = serde_json::to_vec_pretty(&json!({"complete": complete, "ended_because": ended_because})).unwrap_or_default();
+    std::fs::write(dir.join(STUDY_OUTCOME_FILE), bytes)
+}
+
+/// Whether an existing study-owned baseline recorded a completed study walk (as opposed to merely
+/// a `complete: true` recorder manifest from an earlier append before a later append failed).
+fn study_outcome_complete(dir: &Path) -> bool {
+    read_json(&dir.join(STUDY_OUTCOME_FILE)).and_then(|doc| doc.get("complete").and_then(Value::as_bool)) == Some(true)
 }
 
 /// Walk the original when it is a single APK and Settings allow running it, on the device the
@@ -177,18 +306,11 @@ pub(super) fn walk_original(io: &mut dyn Study, s: &Setup) -> Result<Option<Stri
     }
     let (walk, new) = (s.capture.join(ORIGINAL_WALK), s.capture.join(NEW_WALK));
     let backup = walk.with_file_name(format!("{ORIGINAL_WALK}.prev"));
-    // Recover a `.prev` baseline left behind by an interrupted promotion before clearing staging
-    // data so a valid prior baseline is never orphaned or deleted.
-    if !walk.exists()
-        && backup.exists()
-        && let Err(e) = std::fs::rename(&backup, &walk)
-    {
-        return skip(
-            io,
-            &format!(
-                "An earlier study's walk backup in capture/{ORIGINAL_WALK}.prev/ couldn't be restored to capture/{ORIGINAL_WALK}/ ({e}); leaving the backup in place so it is not lost."
-            ),
-        );
+    let stale_marker = walk.with_file_name(PROMOTED_BACKUP_MARKER);
+    // Recover an interrupted `.prev` baseline or retry cleaning up a post-promotion backup before
+    // clearing staging data so a valid prior baseline is never orphaned or permanently blocking.
+    if let Err(err) = prepare_walk_backup(&walk, &backup, &stale_marker) {
+        return skip(io, &err.message);
     }
     // What a stopped study left: never a walk anything reads.
     if new.exists()
@@ -226,15 +348,6 @@ pub(super) fn walk_original(io: &mut dyn Study, s: &Setup) -> Result<Option<Stri
             }
         }
     };
-    // Deep mode may read the package from the manifest; Clean room tells it from the device.
-    let before = if s.deep {
-        None
-    } else {
-        match apps(io, &serial)? {
-            Ok(list) => Some(list),
-            Err(e) => return skip(io, &format!("The apps on {serial} couldn't be listed ({}), so the original wasn't walked.", e.message)),
-        }
-    };
     let known = if s.deep {
         let read = std::fs::metadata(&s.target).ok().filter(|m| m.len() <= MAX_APK).and_then(|_| std::fs::read(&s.target).ok());
         match read.as_deref().and_then(apk_package) {
@@ -245,35 +358,27 @@ pub(super) fn walk_original(io: &mut dyn Study, s: &Setup) -> Result<Option<Stri
         None
     };
     io.say(&format!("Installing the original on {serial} to walk through it…"))?;
-    // Clean room doesn't ask to replace an app that is already there (it couldn't be told apart).
-    // Newer Android installs over it all the same (seen on API 37): the list difference below is
-    // what skips the walk then.
+    // Clean room does not request replacing an already-installed app, and separately requires an
+    // install-correlated package identity verified by `adb_app_install` (matching the on-device
+    // installed APK's digest) so an unrelated concurrent install is never attributed to the target.
     let install = json!({"serial": serial, "apk_path": s.target.display().to_string(), "replace": s.deep});
-    if let Err(e) = soft(io.call("adb_app_install", install))? {
-        return skip(io, &format!("The original couldn't be installed on {serial} ({}), so it wasn't walked.", e.message));
-    }
-    let package = match (known, before) {
-        (Some(p), _) => p,
-        (None, Some(before)) => {
-            let after = match apps(io, &serial)? {
-                Ok(list) => list,
-                Err(e) => {
-                    return skip(io, &format!("The apps on {serial} couldn't be listed after the install ({}), so the original wasn't walked.", e.message));
-                }
-            };
-            match new_package(&before, &after) {
-                Some(p) => p,
-                None => {
-                    return skip(
-                        io,
-                        &format!(
-                            "The original was already installed on {serial} (or something else was installed at the same time), so it couldn't be told apart from the device's apps and wasn't walked."
-                        ),
-                    );
-                }
+    let installed = match soft(io.call("adb_app_install", install))? {
+        Ok(r) => r,
+        Err(e) => return skip(io, &format!("The original couldn't be installed on {serial} ({}), so it wasn't walked.", e.message)),
+    };
+    let package = match known {
+        Some(p) => p,
+        None => match installed.get("installed_package").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+            Some(p) => p.to_string(),
+            None => {
+                return skip(
+                    io,
+                    &format!(
+                        "The device couldn't confirm which installed package came from the original APK on {serial} (it may already have been installed or the device couldn't verify the installed APK), so it wasn't walked."
+                    ),
+                );
             }
-        }
-        (None, None) => return skip(io, "The original's package couldn't be told, so it wasn't walked."),
+        },
     };
     let result = walk_launched(io, s, &serial, &package, &walk, &new);
     // Leave it installed but not on screen, so the install check starts the rebuild on its own.
@@ -304,6 +409,7 @@ fn ending(end: &End) -> String {
         End::Planner(Why::AsksForText) => format!(
             "its first screen asks for text, so the walk stopped there. To go further, record your own walk with adb_walkthrough_record into capture/{ORIGINAL_WALK}/ (without `by: study`, so it is kept)"
         ),
+        End::Planner(Why::Incomplete) => "a screen's control tree was partial or omitted a control's bounds, so the walk stopped there".into(),
         End::TimeLimit => format!("it reached the walk's time limit of {} minutes", MAX_WALK_TIME.as_secs() / 60),
         End::Failed(why) => format!("a step didn't work ({why}), so the walk stopped there"),
         End::Unreadable => "a screen's controls couldn't be read, so the walk stopped there".into(),
@@ -390,54 +496,41 @@ fn walk_launched(io: &mut dyn Study, s: &Setup, serial: &str, package: &str, wal
 
     let new_doc = recorded(new);
     let screens = new_doc.as_ref().map_or(0, |doc| captures(doc).len());
+    let ended_because = ending(&end);
     let new_complete =
         matches!(end, End::Planner(Why::AllTried)) && new_doc.as_ref().is_some_and(|doc| doc.get("complete").and_then(Value::as_bool) == Some(true));
     let had_old = walk.exists();
-    let old_complete = had_old && recorded(walk).is_some_and(|doc| doc.get("complete").and_then(Value::as_bool) == Some(true));
-    // Never let an incomplete new walk silently replace a complete study-owned baseline.
+    // Use the persisted study outcome (not the recorder's `complete` flag in `walkthrough.json`)
+    // for the replacement guard, so a prior walk whose later append failed before writing a
+    // manifest is never mistaken for a completed study walk.
+    let old_complete = had_old && study_outcome_complete(walk);
     if old_complete && !new_complete {
         let _ = std::fs::remove_dir_all(new);
-        return skip(io, &format!("The new walk ended early because {}, so the earlier complete walk in capture/{ORIGINAL_WALK}/ was kept.", ending(&end)));
+        return skip(io, &format!("The new walk ended early because {ended_because}, so the earlier complete walk in capture/{ORIGINAL_WALK}/ was kept."));
     }
-    // Replace the earlier study's walk recoverably: move the previous baseline aside first, and
-    // restore it if moving the new walk into place fails. Never overwrite or delete an unrecovered
-    // `.prev` backup from an earlier failed promotion.
+    // Persist the study's completion outcome before promotion while leaving `walkthrough.json`'s
+    // recorder `complete` flag untouched for `adb_walkthrough_record`'s append contract.
+    if let Err(e) = write_study_outcome(new, new_complete, &ended_because) {
+        return skip(
+            io,
+            &format!("Couldn't record the study's walk outcome in capture/{NEW_WALK}/ ({:?}: {e}); the earlier walk was left as it is.", e.kind()),
+        );
+    }
     let backup = walk.with_file_name(format!("{ORIGINAL_WALK}.prev"));
-    if backup.exists() {
-        return skip(
-            io,
-            &format!(
-                "An earlier walk backup already exists at capture/{ORIGINAL_WALK}.prev/; preserving it instead of replacing capture/{ORIGINAL_WALK}/ (the new walk is in capture/{NEW_WALK}/)."
-            ),
-        );
-    }
-    if had_old && let Err(e) = std::fs::rename(walk, &backup) {
-        return skip(
-            io,
-            &format!("The earlier study's walk in capture/{ORIGINAL_WALK}/ couldn't be moved aside ({e}); the new one is in capture/{NEW_WALK}/."),
-        );
-    }
-    if let Err(e) = std::fs::rename(new, walk) {
-        if had_old && let Err(restore_err) = std::fs::rename(&backup, walk) {
-            return skip(
-                io,
-                &format!(
-                    "The walk couldn't be moved into capture/{ORIGINAL_WALK}/ ({e}) and restoring the previous baseline also failed ({restore_err}); the previous baseline remains in capture/{ORIGINAL_WALK}.prev/ and the new walk is in capture/{NEW_WALK}/."
-                ),
-            );
-        }
-        return skip(io, &format!("The walk couldn't be moved into capture/{ORIGINAL_WALK}/ ({e}); it is in capture/{NEW_WALK}/."));
-    }
-    if had_old {
-        let _ = std::fs::remove_dir_all(&backup);
-    }
-    let mode =
-        if s.deep { "Deep mode read its package from the manifest" } else { "its package was told from the device's app list before and after the install" };
-    let text = format!(
-        "The original was installed on {serial} ({mode}: {package}), started, and walked through from its first screen: {} tap(s), {screens} screen(s) saved in capture/{ORIGINAL_WALK}/ (step-NN.png and step-NN.json, with walkthrough.json listing the steps). It ended because {}. After each build the screen check goes through the same steps on the rebuild and compares each screen's controls and where they sit. The walk types nothing.",
+    let stale_marker = walk.with_file_name(PROMOTED_BACKUP_MARKER);
+    let cleanup_note = match promote_walk(walk, new, &backup, &stale_marker, had_old) {
+        Ok(cleanup_err) => cleanup_err,
+        Err(err) => return skip(io, &err.message),
+    };
+    let mode = if s.deep { "Deep mode read its package from the manifest" } else { "the device verified its installed package against the APK" };
+    let mut text = format!(
+        "The original was installed on {serial} ({mode}: {package}), started, and walked through from its first screen: {} tap(s), {screens} screen(s) saved in capture/{ORIGINAL_WALK}/ (step-NN.png and step-NN.json, with walkthrough.json listing the steps). It ended because {ended_because}. After each build the screen check goes through the same steps on the rebuild and compares each screen's controls and where they sit. The walk types nothing.",
         plan.taps,
-        ending(&end)
     );
+    if let Some(err) = cleanup_note {
+        text.push(' ');
+        text.push_str(&err.message);
+    }
     io.say(&format!("Walked the original: {} tap(s), {screens} screen(s) saved.", plan.taps))?;
     Ok(Some(section(&text)))
 }
@@ -460,23 +553,16 @@ mod tests {
         calls: RefCell<Vec<(String, Value)>>,
         said: Vec<String>,
         on_detail: RefCell<bool>,
-        before: Vec<&'static str>,
-        after: Vec<&'static str>,
+        /// The install-correlated package returned by `adb_app_install`, or `None` when the device
+        /// could not confirm which package came from the original APK.
+        installed_package: Option<&'static str>,
         /// The first screen shows another app.
         elsewhere: bool,
         refuse: Option<&'static str>,
     }
 
     fn phone() -> Phone {
-        Phone {
-            calls: RefCell::default(),
-            said: Vec::new(),
-            on_detail: RefCell::new(false),
-            before: vec!["com.other"],
-            after: vec!["com.other", APP],
-            elsewhere: false,
-            refuse: None,
-        }
+        Phone { calls: RefCell::default(), said: Vec::new(), on_detail: RefCell::new(false), installed_package: Some(APP), elsewhere: false, refuse: None }
     }
 
     impl Phone {
@@ -530,10 +616,7 @@ mod tests {
             }
             match tool {
                 "adb_devices_find" => Ok(json!({"check_pick": {"serial": "emulator-5554", "how": "first_emulator"}})),
-                "adb_apps_list" => {
-                    let installed = self.calls.borrow().iter().any(|(t, _)| t == "adb_app_install");
-                    Ok(json!({"packages": if installed { &self.after } else { &self.before }}))
-                }
+                "adb_app_install" => Ok(json!({"installed_package": self.installed_package})),
                 "adb_walkthrough_record" => self.record(&params),
                 _ => Ok(json!({})),
             }
@@ -628,9 +711,10 @@ mod tests {
         // No adb, or no device.
         let mut p = Phone { refuse: Some("adb_devices_find"), ..phone() };
         assert!(said(&s, &mut p).contains("No Android device or emulator could be found"));
-        // Already installed: Clean room can't tell its package, and nothing is started.
-        let mut p = Phone { after: vec!["com.other"], ..phone() };
-        assert!(said(&s, &mut p).contains("already installed"));
+        // Already installed or unrelated concurrent install: device cannot confirm installed
+        // package, so the automatic walk is skipped and nothing is launched.
+        let mut p = Phone { installed_package: None, ..phone() };
+        assert!(said(&s, &mut p).contains("couldn't confirm which installed package"));
         assert!(!p.tools().iter().any(|t| t == "adb_app_launch"));
         // The install or the start refused.
         let mut p = Phone { refuse: Some("adb_app_install"), ..phone() };
@@ -689,10 +773,87 @@ mod tests {
         assert_eq!(pick(json!({"start": "Medium_Phone", "how": "started"})), Device::Start("Medium_Phone".into()));
         assert!(matches!(pick(json!({"none": {"reason": "no_avd"}, "message": "No phone."})), Device::Skip(w) if w.ends_with("No phone.")));
         assert!(matches!(study_device(&Value::Null), Device::Skip(_)));
-        let set = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
-        assert_eq!(new_package(&set(&["a"]), &set(&["a", "b"])), Some("b".into()));
-        assert_eq!(new_package(&set(&["a"]), &set(&["a"])), None, "already installed");
-        assert_eq!(new_package(&set(&["a"]), &set(&["a", "b", "c"])), None, "two at once can't be told apart");
-        assert_eq!(new_package(&set(&["a", "b"]), &set(&["b", "c"])), Some("c".into()));
+    }
+
+    #[test]
+    fn failed_second_append_persists_incomplete_study_outcome_separate_from_manifest() {
+        let d = tempfile::tempdir().unwrap();
+        let s = setup(&d, "notes.apk");
+        struct FailSecondAppend(Phone, RefCell<usize>);
+        impl Study for FailSecondAppend {
+            fn call(&self, tool: &str, params: Value) -> Result<Value, ToolError> {
+                if tool == "adb_walkthrough_record" && params["append"] == true {
+                    *self.1.borrow_mut() += 1;
+                    if *self.1.borrow() == 2 {
+                        return Err(ToolError::new(ErrorCode::ProgramFailed, "device gone"));
+                    }
+                }
+                self.0.call(tool, params)
+            }
+            fn say(&mut self, text: &str) -> Result<(), ToolError> {
+                self.0.say(text)
+            }
+            fn stop(&self) -> Result<(), ToolError> {
+                Ok(())
+            }
+            fn wait(&self, _d: Duration) -> Result<(), ToolError> {
+                Ok(())
+            }
+        }
+        // First run fails on second append: walkthrough.json still has `complete: true` from the
+        // first append, but study-outcome.json records `complete: false`.
+        let mut p1 = FailSecondAppend(phone(), RefCell::new(0));
+        let _ = walk_original(&mut p1, &s).unwrap().unwrap();
+        let walk_dir = s.capture.join(ORIGINAL_WALK);
+        assert_eq!(read_json(&walk_dir.join("walkthrough.json")).unwrap()["complete"], json!(true));
+        assert!(!study_outcome_complete(&walk_dir), "study outcome must record incomplete despite recorder complete: true");
+
+        // Second run also ends early: because the earlier walk was NOT a completed study walk, the
+        // replacement guard must NOT falsely claim it kept an earlier complete walk.
+        let mut p2 = FailSecondAppend(phone(), RefCell::new(0));
+        let section2 = walk_original(&mut p2, &s).unwrap().unwrap();
+        assert!(!section2.contains("earlier complete walk"), "{section2}");
+
+        // Third run completes fully: study-outcome.json now records `complete: true`.
+        let mut p3 = phone();
+        let _ = walk_original(&mut p3, &s).unwrap().unwrap();
+        assert!(study_outcome_complete(&walk_dir));
+
+        // Fourth run ends early: now the completed baseline IS preserved!
+        let mut p4 = FailSecondAppend(phone(), RefCell::new(0));
+        let section4 = walk_original(&mut p4, &s).unwrap().unwrap();
+        assert!(section4.contains("earlier complete walk"), "{section4}");
+    }
+
+    #[test]
+    fn post_promotion_backup_is_retried_while_uncommitted_backup_is_preserved() {
+        let d = tempfile::tempdir().unwrap();
+        let walk = d.path().join(ORIGINAL_WALK);
+        let new = d.path().join(NEW_WALK);
+        let backup = d.path().join(format!("{ORIGINAL_WALK}.prev"));
+        let marker = d.path().join(PROMOTED_BACKUP_MARKER);
+
+        // Case 1: Recovery backup (walk absent, backup present) is restored automatically.
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("walkthrough.json"), br#"{"by":"study"}"#).unwrap();
+        prepare_walk_backup(&walk, &backup, &marker).unwrap();
+        assert!(walk.join("walkthrough.json").is_file() && !backup.exists());
+
+        // Case 2: Uncommitted backup (both walk and backup exist, NO promoted marker) is preserved
+        // and promotion returns a structured UncommittedBackupPresent error.
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        let err = promote_walk(&walk, &new, &backup, &marker, true).unwrap_err();
+        assert_eq!(err.kind, BackupErrorKind::UncommittedBackupPresent);
+        assert!(backup.exists(), "recovery backup must never be deleted");
+
+        // Case 3: Post-promotion backup (marked with PROMOTED_BACKUP_MARKER) is retried and cleaned
+        // up on the next run so future promotion succeeds.
+        std::fs::write(&marker, b"promoted\n").unwrap();
+        prepare_walk_backup(&walk, &backup, &marker).unwrap();
+        assert!(!backup.exists() && !marker.exists());
+        let cleanup_err = promote_walk(&walk, &new, &backup, &marker, true).unwrap();
+        assert!(cleanup_err.is_none());
+        assert!(walk.exists() && !new.exists() && !backup.exists() && !marker.exists());
     }
 }

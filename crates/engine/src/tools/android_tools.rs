@@ -463,11 +463,24 @@ fn base_of_set(bytes: &[u8], z: &zip::ZipArchive, cancel: &crate::CancelToken) -
         let Some(m) = iz.entries.iter().find(|x| x.name == "AndroidManifest.xml") else { continue };
         let Ok(manifest_bytes) = zip::read_entry(&inner, m, MAX_MEMBER) else { continue };
         let Ok(doc) = axml::parse(&manifest_bytes) else { continue };
-        let is_split = doc.nodes.iter().any(|n| match n {
-            axml::Node::Start { name, attributes, .. } if name == "manifest" => attributes.iter().any(|a| a.name == "split" && !a.value.is_empty()),
-            _ => false,
-        });
-        if !is_split {
+        // A truncated manifest can drop root attributes (including `split`), so it cannot
+        // establish that this candidate is the base APK; skip it and keep scanning.
+        if doc.truncated {
+            continue;
+        }
+        let mut saw_manifest = false;
+        let mut is_split = false;
+        for n in &doc.nodes {
+            if let axml::Node::Start { name, attributes, .. } = n
+                && name == "manifest"
+            {
+                saw_manifest = true;
+                if attributes.iter().any(|a| a.name == "split" && !a.value.is_empty()) {
+                    is_split = true;
+                }
+            }
+        }
+        if saw_manifest && !is_split {
             return Ok(SetBase::Found(e.name.clone(), inner));
         }
     }

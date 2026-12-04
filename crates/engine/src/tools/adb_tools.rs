@@ -1075,7 +1075,7 @@ pub(super) fn screencap(adb: &Adb, serial: &str) -> Result<Vec<u8>, ToolError> {
     if !out.success && out.stdout.is_empty() {
         return Err(exec_error("screencap", &out));
     }
-    if let Err(err) = super::web_common::decode_png(&out.stdout) {
+    if let Err(err) = super::web_common::validate_png(&out.stdout) {
         if err.code == ErrorCode::OverLimit {
             return Err(err);
         }
@@ -1238,6 +1238,76 @@ pub(crate) fn force_stop(adb: &Adb, serial: &str, package: &str) -> Result<(), T
     Ok(())
 }
 
+/// Stream-hash an opaque APK file on disk without inspecting its internal contents.
+fn file_sha256_hex(path: &std::path::Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Whether `p` is a safe on-device APK path from `pm path` that can be passed to `sha256sum`
+/// without any shell metacharacters.
+fn valid_device_apk_path(p: &str) -> bool {
+    p.starts_with('/') && p.len() <= 512 && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b'~' | b'='))
+}
+
+/// Extract the base APK path from `pm path <pkg>` stdout (`package:/data/app/.../base.apk`).
+fn parse_pm_path_apk(stdout: &str) -> Option<String> {
+    let paths: Vec<&str> = stdout.lines().filter_map(|l| l.trim().strip_prefix("package:")).filter(|p| valid_device_apk_path(p)).collect();
+    paths.iter().copied().find(|p| p.ends_with("/base.apk")).or_else(|| paths.first().copied()).map(str::to_string)
+}
+
+/// Extract a lowercase 64-hex SHA-256 digest from the first whitespace token of `sha256sum` output.
+fn parse_sha256sum_hex(stdout: &str) -> Option<String> {
+    let tok = stdout.split_whitespace().next()?;
+    (tok.len() == 64 && tok.bytes().all(|b| b.is_ascii_hexdigit())).then(|| tok.to_ascii_lowercase())
+}
+
+/// List third-party package names on `serial` (best-effort; `None` if adb shell fails).
+fn list_third_party_packages(adb: &Adb, serial: &str) -> Option<std::collections::BTreeSet<String>> {
+    let out = adb.shell(serial, "pm list packages -3").ok()?;
+    if !out.success {
+        return None;
+    }
+    Some(out.stdout_text().lines().filter_map(|l| l.trim().strip_prefix("package:").map(str::trim)).filter(|p| !p.is_empty()).map(str::to_string).collect())
+}
+
+/// Verify which newly installed package on `serial` actually matches the opaque SHA-256 of the
+/// local APK file just installed, using only `pm path` and `sha256sum` on the device. Returns
+/// `None` if no candidate matches or if the device cannot verify it.
+fn correlate_installed_package(adb: &Adb, serial: &str, apk_sha256: &str, candidates: &[String]) -> Option<String> {
+    let mut matched: Option<String> = None;
+    for pkg in candidates.iter().take(8) {
+        let Ok(pkg) = adb::validate_package(pkg) else { continue };
+        let Ok(path_out) = adb.shell(serial, &format!("pm path {pkg}")) else { continue };
+        if !path_out.success {
+            continue;
+        }
+        let Some(dev_apk) = parse_pm_path_apk(&path_out.stdout_text()) else { continue };
+        let Ok(sum_out) = adb.shell(serial, &format!("sha256sum {dev_apk}")) else { continue };
+        if !sum_out.success {
+            continue;
+        }
+        if parse_sha256sum_hex(&sum_out.stdout_text()).as_deref() == Some(apk_sha256) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(pkg.to_string());
+        }
+    }
+    matched
+}
+
 fn adb_app_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: InstallParams = parse_params(params)?;
     let serial = serial_of(&p.serial)?;
@@ -1246,10 +1316,23 @@ fn adb_app_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
         return Err(ToolError::invalid(format!("{} is not a file", apk.display())));
     }
     let adb = adb_for(ctx)?;
+    let before = list_third_party_packages(&adb, serial);
     let combined = install_apk(&adb, serial, &apk, p.replace)?;
+    // Establish an install-correlated package identity permitted in Clean Room mode: match any
+    // newly added package's on-device `base.apk` SHA-256 against the local APK file's opaque
+    // SHA-256. An unrelated concurrent install fails the digest check and is never attributed.
+    let installed_package = before.and_then(|before_set| {
+        let after_set = list_third_party_packages(&adb, serial)?;
+        let added: Vec<String> = after_set.difference(&before_set).cloned().collect();
+        if added.is_empty() {
+            return None;
+        }
+        let apk_sha256 = file_sha256_hex(&apk)?;
+        correlate_installed_package(&adb, serial, &apk_sha256, &added)
+    });
     let apk_s = apk.to_string_lossy().into_owned();
     let e = dev_ev(ctx, "adb_app_install", serial, json!({"serial": serial, "apk_path": apk_s, "replace": p.replace}))
-        .result(json!({"apk_path": apk, "replace": p.replace, "output": combined}))
+        .result(json!({"apk_path": apk, "replace": p.replace, "installed_package": installed_package, "output": combined}))
         .summary(format!("Installed {}.", apk.display()))
         .limitation(Limitation::new("device_changed", "This installed an app onto the device."))
         .coverage(Coverage::complete(1))
@@ -1657,5 +1740,22 @@ mod tests {
         assert_eq!(clip("a€b", 2), ("a".to_string(), true));
         assert_eq!(clip("abc", 2), ("ab".to_string(), true));
         assert_eq!(clip("abc", 3), ("abc".to_string(), false));
+    }
+
+    #[test]
+    fn install_correlation_parsers_reject_unsafe_paths_and_bad_digests() {
+        assert_eq!(
+            parse_pm_path_apk("package:/data/app/~~abc==/com.me.app-xyz==/split_config.en.apk\npackage:/data/app/~~abc==/com.me.app-xyz==/base.apk\n"),
+            Some("/data/app/~~abc==/com.me.app-xyz==/base.apk".into())
+        );
+        assert_eq!(parse_pm_path_apk("package:/data/app/x; rm -rf /\n"), None);
+        assert_eq!(parse_pm_path_apk("package:relative/base.apk\n"), None);
+        let hex = "A".repeat(64);
+        assert_eq!(parse_sha256sum_hex(&format!("{hex}  /data/app/base.apk\n")), Some("a".repeat(64)));
+        assert_eq!(parse_sha256sum_hex("not-a-hash /data/app/base.apk\n"), None);
+        let f = craft_anything_testkit::temp_file("apk-digest.bin", b"opaque apk payload");
+        let digest = file_sha256_hex(&f).unwrap();
+        assert_eq!(digest.len(), 64);
+        assert_eq!(digest, craft_anything_evidence::sha256_hex(b"opaque apk payload"));
     }
 }

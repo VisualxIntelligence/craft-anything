@@ -75,6 +75,9 @@ pub enum Why {
     LeftApp,
     /// The first screen has a field to type into and nothing a walk may tap.
     AsksForText,
+    /// The screen capture was partial or lacked bounds for an expected control, so the walk cannot
+    /// tell which controls remain.
+    Incomplete,
 }
 
 /// What to do next.
@@ -158,48 +161,78 @@ fn centre(n: &Value) -> Option<(u32, u32, i64, i64)> {
     Some((x, y, t, l))
 }
 
-/// Stable identity for one clickable control: uses `resource_id` when present (so rows with
-/// distinct IDs keep the same key across captures even if rows reorder or disable), falling back
-/// to `name(n)` otherwise.
-fn row_identity(n: &Value) -> (String, bool) {
-    let base = name(n);
-    let rid = text(n, "resource_id");
-    if rid.is_empty() { (base, false) } else { (format!("{base} [{rid}]"), true) }
+/// Whether a saved capture tree is incomplete or truncated.
+fn tree_is_partial(tree: &Value) -> bool {
+    flag(tree, "incomplete")
+        || tree.get("dropped").and_then(Value::as_u64).unwrap_or(0) > 0
+        || tree.get("nodes").and_then(Value::as_array).is_some_and(|a| a.len() > MAX_CONTROLS)
+}
+
+/// Whether `n` is a clickable control eligible to be considered a tap candidate (before checking
+/// bounds or mutable `enabled` state).
+fn eligible_clickable(n: &Value) -> bool {
+    flag(n, "clickable") && !flag(n, "checkable") && !typed_into(n) && !says(n, RISKY_WORDS)
 }
 
 struct Candidates {
     items: Vec<(String, u32, u32)>,
     unstable_dups: std::collections::BTreeMap<String, usize>,
+    /// Keys of enabled eligible controls that had valid bounds (used to detect a later partial
+    /// capture that keeps a control's name while omitting its bounds).
+    bounded_names: BTreeSet<String>,
 }
 
 /// The controls of a screen a walk may tap, in reading order (top to bottom, then left to right),
-/// each with its key: distinct `resource_id`s keep stable keys; controls sharing both kind/label
-/// and lacking distinct IDs are numbered before filtering on mutable `enabled` state.
+/// each with its key:
+/// - A `resource_id` that uniquely identifies one eligible control on the screen is used alone as
+///   the key (`id:<rid>`), so label changes do not change the control's identity.
+/// - Missing or repeated `resource_id`s fall back to `name` (plus `[rid]` when repeated), numbered
+///   before filtering on mutable `enabled` state so disabling a row does not reassign another row's
+///   key.
 fn candidates_with_duplicates(tree: &Value) -> Candidates {
-    let mut found: Vec<(i64, i64, String, bool, u32, u32, bool)> = nodes(tree)
-        .filter(|n| flag(n, "clickable") && !flag(n, "checkable") && !typed_into(n) && !says(n, RISKY_WORDS))
+    let mut found: Vec<(i64, i64, String, String, u32, u32, bool)> = nodes(tree)
+        .filter(|n| eligible_clickable(n))
         .filter_map(|n| {
-            let (id, has_rid) = row_identity(n);
-            centre(n).map(|(x, y, top, left)| (top, left, id, has_rid, x, y, flag(n, "enabled")))
+            let rid = text(n, "resource_id").to_string();
+            let base = name(n);
+            centre(n).map(|(x, y, top, left)| (top, left, rid, base, x, y, flag(n, "enabled")))
         })
         .collect();
     found.sort_by_key(|a| (a.0, a.1));
+    let mut rid_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for (_, _, rid, _, _, _, _) in &found {
+        if !rid.is_empty() {
+            *rid_counts.entry(rid.clone()).or_insert(0) += 1;
+        }
+    }
     let mut seen: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut unstable_dups: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut items = Vec::new();
-    for (_, _, id, has_rid, x, y, enabled) in found {
-        let n = seen.entry(id.clone()).or_insert(0);
-        *n = n.saturating_add(1);
-        if !has_rid {
-            *unstable_dups.entry(id.clone()).or_insert(0) += 1;
-        }
-        let key = if *n == 1 { id } else { format!("{id} #{n}") };
+    let mut bounded_names = BTreeSet::new();
+    for (_, _, rid, base, x, y, enabled) in found {
+        let unique_rid = !rid.is_empty() && rid_counts.get(&rid).copied().unwrap_or(0) == 1;
+        let key = if unique_rid {
+            format!("id:{rid}")
+        } else {
+            let fallback = if rid.is_empty() { base.clone() } else { format!("{base} [{rid}]") };
+            let n = seen.entry(fallback.clone()).or_insert(0);
+            *n = n.saturating_add(1);
+            *unstable_dups.entry(fallback.clone()).or_insert(0) += 1;
+            if *n == 1 { fallback } else { format!("{fallback} #{n}") }
+        };
         if enabled {
+            bounded_names.insert(base);
             items.push((key, x, y));
         }
     }
     unstable_dups.retain(|_, c| *c > 1);
-    Candidates { items, unstable_dups }
+    Candidates { items, unstable_dups, bounded_names }
+}
+
+/// Whether `current` contains an enabled eligible control whose bounds are missing even though a
+/// control with the same name had valid bounds on `first`.
+fn lacks_bounds_for_known_control(first_bounded: &BTreeSet<String>, current: &Value) -> bool {
+    nodes(current).any(|n| eligible_clickable(n) && flag(n, "enabled") && centre(n).is_none() && first_bounded.contains(&name(n)))
 }
 
 /// The next step. `first` is the capture of the app's first screen and `current` the last one;
@@ -217,7 +250,13 @@ pub fn next(plan: &Plan, first: &Value, current: &Value, app: &str, after_back: 
     if plan.taps >= MAX_TAPS {
         return Next::Done(Why::TapLimit);
     }
+    if tree_is_partial(first) || tree_is_partial(current) {
+        return Next::Done(Why::Incomplete);
+    }
     let first_cands = candidates_with_duplicates(first);
+    if lacks_bounds_for_known_control(&first_cands.bounded_names, current) {
+        return Next::Done(Why::Incomplete);
+    }
     let cur_cands = candidates_with_duplicates(current);
     // If un-ID'd duplicate controls changed count between captures after we already tried one,
     // positional `#n` numbering can no longer match rows safely across captures: stop instead of
@@ -367,5 +406,55 @@ mod tests {
         }
         let huge = screen(vec![with(node("Button", "Far", 0, 0), "bounds", json!({"left": 0, "top": i64::MAX - 1, "right": i64::MAX, "bottom": i64::MAX}))]);
         assert!(matches!(next(&Plan::default(), &huge, &huge, "com.me.app", false), Next::Done(_)));
+    }
+
+    #[test]
+    fn unique_resource_ids_stay_stable_when_labels_swap_and_repeated_ids_fall_back() {
+        let first = screen(vec![
+            with(node("Button", "Open", 100, 0), "resource_id", json!("com.me.app:id/primary")),
+            with(node("Button", "View", 300, 0), "resource_id", json!("com.me.app:id/secondary")),
+        ]);
+        let swapped = screen(vec![
+            with(node("Button", "View", 100, 0), "resource_id", json!("com.me.app:id/primary")),
+            with(node("Button", "Open", 300, 0), "resource_id", json!("com.me.app:id/secondary")),
+        ]);
+        let mut plan = Plan::default();
+        let (k1, _, y1) = {
+            let n = next(&plan, &first, &first, "com.me.app", false);
+            let (k, x, y) = tap(&n);
+            (k.to_string(), x, y)
+        };
+        assert_eq!((k1.as_str(), y1), ("id:com.me.app:id/primary", 150));
+        plan.tried.insert(k1);
+        plan.taps += 1;
+        // Even though labels swapped between the two unique-ID buttons, the second button is tapped
+        // next and the first button is NOT tapped a second time.
+        let n2 = next(&plan, &first, &swapped, "com.me.app", false);
+        assert_eq!(tap(&n2), ("id:com.me.app:id/secondary", 100, 350));
+
+        // Repeated resource IDs fall back to label + id, keeping distinct labels distinguishable.
+        let repeated = screen(vec![
+            with(node("Button", "Alpha", 100, 0), "resource_id", json!("com.me.app:id/row")),
+            with(node("Button", "Beta", 300, 0), "resource_id", json!("com.me.app:id/row")),
+        ]);
+        let mut rep_plan = Plan::default();
+        let r1 = next(&rep_plan, &repeated, &repeated, "com.me.app", false);
+        assert_eq!(tap(&r1).0, "Button \"Alpha\" [com.me.app:id/row]");
+        rep_plan.tried.insert(tap(&r1).0.into());
+        let r2 = next(&rep_plan, &repeated, &repeated, "com.me.app", false);
+        assert_eq!(tap(&r2).0, "Button \"Beta\" [com.me.app:id/row]");
+    }
+
+    #[test]
+    fn partial_capture_or_missing_bounds_never_returns_all_tried() {
+        let first = screen(vec![node("Button", "First", 100, 0), node("Button", "Second", 300, 0)]);
+        let plan = Plan { tried: ["Button \"First\"".to_string()].into(), taps: 1 };
+        // Partial capture retains "Second"'s name so screen_of matches, but omits its bounds.
+        let missing_bounds = screen(vec![node("Button", "First", 100, 0), with(node("Button", "Second", 300, 0), "bounds", Value::Null)]);
+        assert_eq!(next(&plan, &first, &missing_bounds, "com.me.app", false), Next::Done(Why::Incomplete));
+        // Explicitly marked incomplete capture also stops as Incomplete rather than AllTried.
+        let mut partial = first.clone();
+        partial["incomplete"] = json!(true);
+        assert_eq!(next(&plan, &first, &partial, "com.me.app", false), Next::Done(Why::Incomplete));
     }
 }

@@ -166,13 +166,16 @@ fn env(ctx: &Ctx<'_>) -> Environment {
 /// The emulators adb lists, each asked for its virtual device's name and whether it has booted.
 /// A device that doesn't answer keeps `None`s; only a failing `adb devices` is an error.
 fn running(adb: &Adb) -> Result<Vec<Running>, ToolError> {
-    running_until(adb, None, None)
+    Ok(running_until(adb, None, None)?.unwrap_or_default())
 }
 
 /// Like [`running`], but bounds every adb query against `deadline` (recomputing remaining budget
 /// before each call without rounding subsecond budgets up) and skips probing unrelated emulators
-/// once `focus_serial` is known.
-fn running_until(adb: &Adb, deadline: Option<Instant>, focus_serial: Option<&str>) -> Result<Vec<Running>, ToolError> {
+/// once `focus_serial` is known. Returns `Ok(None)` if `deadline` expired before `adb devices`
+/// could even run, so callers do not overwrite a previously observed emulator with an empty list.
+/// When the deadline expires mid-device (e.g. after the name probe succeeds and before the boot
+/// probe runs), the observed device row and its name are retained with `booted: None`.
+fn running_until(adb: &Adb, deadline: Option<Instant>, focus_serial: Option<&str>) -> Result<Option<Vec<Running>>, ToolError> {
     let scoped = |base: &Adb| -> Option<Adb> {
         let Some(dl) = deadline else { return Some(base.clone()) };
         let rem = dl.saturating_duration_since(Instant::now());
@@ -182,26 +185,38 @@ fn running_until(adb: &Adb, deadline: Option<Instant>, focus_serial: Option<&str
         let budget = rem.min(QUICK);
         Some(base.clone().timeout(budget).idle_timeout(budget))
     };
-    let Some(list_adb) = scoped(adb) else { return Ok(Vec::new()) };
+    let Some(list_adb) = scoped(adb) else { return Ok(None) };
     let mut out = Vec::new();
     for d in list_adb.devices()?.into_iter().filter(|d| emulator::is_emulator_serial(&d.serial)).take(64) {
         let online = d.is_online();
         let probe_this = focus_serial.is_none_or(|s| s == d.serial);
+        let mut timed_out = false;
         let name = if online && probe_this {
-            let Some(q) = scoped(adb) else { break };
-            q.targeted(&d.serial, ["emu", "avd", "name"]).ok().and_then(|o| emulator::parse_avd_name(&o.stdout_text()))
+            if let Some(q) = scoped(adb) {
+                q.targeted(&d.serial, ["emu", "avd", "name"]).ok().and_then(|o| emulator::parse_avd_name(&o.stdout_text()))
+            } else {
+                timed_out = true;
+                None
+            }
         } else {
             None
         };
-        let booted = if online && probe_this {
-            let Some(q) = scoped(adb) else { break };
-            booted(&q, &d.serial)
+        let booted = if online && probe_this && !timed_out {
+            if let Some(q) = scoped(adb) {
+                booted(&q, &d.serial)
+            } else {
+                timed_out = true;
+                None
+            }
         } else {
             None
         };
         out.push(Running { serial: d.serial, state: d.state, name, booted });
+        if timed_out {
+            break;
+        }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// The serials of the emulators this session started without a window (and hasn't stopped).
@@ -401,8 +416,41 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
     let mut seen = already.clone();
     loop {
         ctx.cancel.check()?;
+        // Check launcher exit before inspecting `seen` or accepting `Booted`: if a concurrent
+        // launch won the port race on `owned_serial`, our launcher fails to bind and exits
+        // non-zero even though a foreign row appears at `owned_serial`. A launcher that handed
+        // the device to another process and left with code 0 is still starting.
+        if let Some(l) = &launched
+            && let Some(ended) = l.ended()
+            && ended.code != Some(0)
+        {
+            let tail = log_tail(&log);
+            let lower = tail.to_ascii_lowercase();
+            let port_bind_error =
+                lower.contains("address already in use") || lower.contains("failed to bind") || lower.contains("cannot bind") || lower.contains("console port");
+            if port_bind_error
+                && tried_ports.len() < 4
+                && let Some(failed_port) = owned_port
+            {
+                tried_ports.push(failed_port);
+                if let Some(next_port) = choose_console_port(&before_serials, &tried_ports) {
+                    owned_port = Some(next_port);
+                    owned_serial = Some(format!("emulator-{next_port}"));
+                    args = build_args(options, owned_port);
+                    launched = Some(launch(ctx, &args)?);
+                    attempt = Instant::now();
+                    watch = BootWatch::default();
+                    seen = None;
+                    continue;
+                }
+            }
+            let code = ended.code.map_or_else(|| "it was stopped".to_string(), |c| format!("exit code {c}"));
+            let said = if tail.is_empty() { String::new() } else { format!(" It printed:\n{tail}") };
+            return Err(ToolError::new(ErrorCode::ProgramFailed, format!("The Android emulator closed before {name} started ({code}).{said}"))
+                .with_remediation(format!("Its whole output is in {}.", log.display())));
+        }
         let at = attempt.elapsed();
-        match watch.look(at, emulator::boot_phase(seen.as_ref().map(|r| (r.online(), r.booted))), wait_d) {
+        match watch.look(at, emulator::boot_phase(seen.as_ref().map(|r| (r.online(), effective_booted(r, name)))), wait_d) {
             Verdict::Booted | Verdict::TimedOut(_) => break,
             Verdict::StuckOffline => {
                 let serial = seen.as_ref().map(|r| r.serial.clone()).unwrap_or_default();
@@ -440,35 +488,6 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
             }
             Verdict::Continue => {}
         }
-        // A launcher that gave up says why in its log; one that handed the device to another
-        // process and left with code 0 is still starting.
-        if let Some(l) = &launched
-            && let Some(ended) = l.ended()
-            && ended.code != Some(0)
-            && seen.is_none()
-        {
-            let tail = log_tail(&log);
-            let lower = tail.to_ascii_lowercase();
-            let port_bind_error =
-                lower.contains("address already in use") || lower.contains("failed to bind") || lower.contains("cannot bind") || lower.contains("console port");
-            if port_bind_error
-                && tried_ports.len() < 4
-                && let Some(failed_port) = owned_port
-            {
-                tried_ports.push(failed_port);
-                if let Some(next_port) = choose_console_port(&before_serials, &tried_ports) {
-                    owned_port = Some(next_port);
-                    owned_serial = Some(format!("emulator-{next_port}"));
-                    args = build_args(options, owned_port);
-                    launched = Some(launch(ctx, &args)?);
-                    continue;
-                }
-            }
-            let code = ended.code.map_or_else(|| "it was stopped".to_string(), |c| format!("exit code {c}"));
-            let said = if tail.is_empty() { String::new() } else { format!(" It printed:\n{tail}") };
-            return Err(ToolError::new(ErrorCode::ProgramFailed, format!("The Android emulator closed before {name} started ({code}).{said}"))
-                .with_remediation(format!("Its whole output is in {}.", log.display())));
-        }
         let deadline = attempt + wait_d;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -479,12 +498,12 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
             continue;
         }
         // adb may be restarting its server while the emulator registers; a failed look is tried again.
-        if let Ok(now) = running_until(&adb, Some(deadline), owned_serial.as_deref()) {
+        if let Ok(Some(now)) = running_until(&adb, Some(deadline), owned_serial.as_deref()) {
             seen = pick_ours(&now, owned_serial.as_deref(), name);
             if let Some(r) = &seen {
                 ctx.report(
                     None,
-                    if r.booted == Some(true) {
+                    if is_ready(r, name) {
                         format!("{name} is ready.")
                     } else if !r.online() {
                         format!("{name} is listed as {} ({})…", r.serial, r.state)
@@ -505,8 +524,8 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
     }
     Ok(Started {
         serial: seen.as_ref().map(|r| r.serial.clone()),
-        booted: seen.as_ref().is_some_and(|r| r.booted == Some(true)),
-        phase: emulator::boot_phase(seen.as_ref().map(|r| (r.online(), r.booted))),
+        booted: seen.as_ref().is_some_and(|r| is_ready(r, name)),
+        phase: emulator::boot_phase(seen.as_ref().map(|r| (r.online(), effective_booted(r, name)))),
         already_running: already.is_some(),
         cold_retry,
         waited_seconds: started.elapsed().as_secs(),
@@ -531,12 +550,25 @@ fn choose_console_port(before: &[String], skip: &[u16]) -> Option<u16> {
     })
 }
 
+/// Whether `r` has booted AND its console-reported AVD name matches `expected_name`.
+fn is_ready(r: &Running, expected_name: &str) -> bool {
+    r.booted == Some(true) && r.name.as_deref() == Some(expected_name)
+}
+
+/// Effective boot state for [`BootWatch`]: never report `Some(true)` until the row's AVD name is
+/// confirmed to match `expected_name`, preventing a port-race foreign emulator from being treated
+/// as ready before its name or our launcher's exit is observed.
+fn effective_booted(r: &Running, expected_name: &str) -> Option<bool> {
+    if r.booted == Some(true) && r.name.as_deref() != Some(expected_name) { Some(false) } else { r.booted }
+}
+
 /// The emulator in `now` that is the one being waited for: when this call bound an explicit
-/// `owned_serial` via `-port`, that exact serial takes precedence whether online or offline;
-/// otherwise (reusing an already-running emulator) fall back to AVD-name matching.
+/// `owned_serial` via `-port`, that exact serial takes precedence whether online or offline,
+/// unless its console-reported AVD name proves another emulator won that port; otherwise (reusing
+/// an already-running emulator) fall back to AVD-name matching.
 fn pick_ours(now: &[Running], owned_serial: Option<&str>, name: &str) -> Option<Running> {
     if let Some(s) = owned_serial {
-        return now.iter().find(|r| r.serial == s).cloned();
+        return now.iter().find(|r| r.serial == s && r.name.as_deref().is_none_or(|n| n == name)).cloned();
     }
     now.iter().find(|r| r.name.as_deref() == Some(name)).cloned()
 }
@@ -796,6 +828,16 @@ mod tests {
         let named = [seen("emulator-5556", "offline", None), seen("emulator-5558", "device", Some("Phone"))];
         assert_eq!(pick_ours(&named, Some("emulator-5556"), "Phone").map(|r| r.serial), Some("emulator-5556".into()));
         assert_eq!(pick_ours(&named, None, "Phone").map(|r| r.serial), Some("emulator-5558".into()));
+        // A foreign AVD reporting a different name on `owned_serial` (lost port race) is rejected.
+        let foreign = [Running { serial: "emulator-5556".into(), state: "device".into(), name: Some("Other".into()), booted: Some(true) }];
+        assert!(pick_ours(&foreign, Some("emulator-5556"), "Phone").is_none());
+        // Even before its name is known, an online row is not reported ready until its name matches.
+        let unnamed_booted = Running { serial: "emulator-5556".into(), state: "device".into(), name: None, booted: Some(true) };
+        assert!(!is_ready(&unnamed_booted, "Phone"));
+        assert_eq!(effective_booted(&unnamed_booted, "Phone"), Some(false));
+        let matching_booted = Running { serial: "emulator-5556".into(), state: "device".into(), name: Some("Phone".into()), booted: Some(true) };
+        assert!(is_ready(&matching_booted, "Phone"));
+        assert_eq!(effective_booted(&matching_booted, "Phone"), Some(true));
     }
 
     #[test]

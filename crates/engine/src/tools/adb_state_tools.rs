@@ -9,7 +9,7 @@ use super::native_common::spec;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_engines::adb;
 use craft_anything_engines::android_state::{self, PermissionKind};
-use craft_anything_evidence::{Coverage, ErrorCode, Limitation, ToolError};
+use craft_anything_evidence::{Coverage, CoverageStatus, ErrorCode, Limitation, ToolError};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -60,6 +60,7 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     }
     let stack = android_state::parse_activities(&text);
     let mut lims = Vec::new();
+    let mut partial = false;
     if stack.tasks.is_empty() {
         lims.push(Limitation::new(
             "no_tasks_read",
@@ -67,6 +68,7 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         ));
     }
     if stack.truncated {
+        partial = true;
         lims.push(Limitation::new(
             "truncated",
             format!("Lists were cut at {} tasks of {} activities.", android_state::MAX_TASKS, android_state::MAX_ACTIVITIES),
@@ -84,29 +86,42 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
                 (Some(!parsed.is_empty()), parsed)
             }
             Err(err) => {
+                partial = true;
                 lims.push(Limitation::new("pidof_failed", format!("Could not check whether {pkg} is running: {}", err.message)));
                 (None, Vec::new())
             }
         };
-        let dump = adb.shell(serial, &format!("dumpsys package {pkg}"))?;
-        let dump_text = dump.stdout_text();
-        let dump_err = dump.stderr_text();
-        let perms = android_state::parse_permissions(&dump_text, pkg);
-        let timed_out = dump_text.contains("DUMP TIMEOUT") || dump_err.contains("DUMP TIMEOUT") || dump_text.contains("Can't find service: package");
-        let has_listing = dump_text.lines().any(|l| matches!(l.trim(), "Packages:" | "Shared users:" | "Activity Resolver Table:" | "Dexopt state:"))
-            || dump_text.contains("Unable to find package:");
-        let installed = if !dump.success || timed_out || (!perms.found && !has_listing) {
-            lims.push(Limitation::new("package_dump_failed", format!("The device did not return a complete package listing for {pkg}.")));
-            None
-        } else {
-            if !perms.found {
-                lims.push(Limitation::new("package_not_listed", format!("The device's package listing doesn't name {pkg}; it may not be installed.")));
+        let (perms, installed, dump_incomplete) = match adb.shell(serial, &format!("dumpsys package {pkg}")) {
+            Ok(dump) => {
+                let dump_text = dump.stdout_text();
+                let dump_err = dump.stderr_text();
+                let perms = android_state::parse_permissions(&dump_text, pkg);
+                let timed_out = dump_text.contains("DUMP TIMEOUT") || dump_err.contains("DUMP TIMEOUT") || dump_text.contains("Can't find service: package");
+                let has_listing = dump_text.lines().any(|l| matches!(l.trim(), "Packages:" | "Shared users:" | "Activity Resolver Table:" | "Dexopt state:"))
+                    || dump_text.contains("Unable to find package:");
+                if !dump.success || timed_out || (!perms.found && !has_listing) {
+                    lims.push(Limitation::new("package_dump_failed", format!("The device did not return a complete package listing for {pkg}.")));
+                    (perms, None, true)
+                } else {
+                    let found = perms.found;
+                    if !found {
+                        lims.push(Limitation::new("package_not_listed", format!("The device's package listing doesn't name {pkg}; it may not be installed.")));
+                    }
+                    (perms, Some(found), false)
+                }
             }
-            Some(perms.found)
+            Err(err) => {
+                lims.push(Limitation::new("package_dump_failed", format!("Could not read the package listing for {pkg}: {}", err.message)));
+                (android_state::Permissions::default(), None, true)
+            }
         };
+        if dump_incomplete || perms.truncated {
+            partial = true;
+        }
         if perms.truncated {
             lims.push(Limitation::new("permissions_truncated", format!("Permissions were cut at {}.", android_state::MAX_PERMISSIONS)));
         }
+        let permissions_complete = !dump_incomplete && !perms.truncated;
         let runtime_denied: Vec<Value> = perms
             .held
             .iter()
@@ -114,6 +129,7 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             .map(|x| json!({"permission": x.name, "user": x.user}))
             .collect();
         let granted: std::collections::BTreeSet<&str> = perms.held.iter().filter(|x| x.granted == Some(true)).map(|x| x.name.as_str()).collect();
+        let granted_count = permissions_complete.then_some(granted.len());
         app = json!({
             "package": pkg,
             "installed": installed,
@@ -123,36 +139,50 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "tasks": stack.tasks_of(pkg).map(|t| t.id).collect::<Vec<_>>(),
             "requested_permissions": perms.requested,
             "held_permissions": perms.held,
-            "granted_count": granted.len(),
+            "permissions_complete": permissions_complete,
+            "granted_count": granted_count,
+            "observed_granted_count": granted.len(),
             "runtime_denied": runtime_denied,
         });
     } else {
         lims.push(Limitation::new("no_app", "No app was named and none is on screen, so no app's permissions were read."));
     }
 
-    let summary = match (&stack.resumed, &app) {
-        (Some(r), Value::Object(a)) => format!(
-            "{} is on screen; {} task(s). {}: {}, {} permission(s) granted.",
-            r.class,
-            stack.tasks.len(),
-            a.get("package").and_then(Value::as_str).unwrap_or_default(),
-            match a.get("running").and_then(Value::as_bool) {
-                Some(true) => "running",
-                Some(false) => "not running",
-                None => "running state unknown",
-            },
-            a.get("granted_count").and_then(Value::as_u64).unwrap_or(0)
-        ),
-        (Some(r), _) => format!("{} is on screen; {} task(s).", r.class, stack.tasks.len()),
-        (None, _) => format!("No activity is on screen; {} task(s).", stack.tasks.len()),
-    };
+    let summary = format_summary(&stack, &app);
+    let mut coverage = Coverage::complete(stack.tasks.len() as u64);
+    if partial {
+        coverage.status = CoverageStatus::Partial;
+    }
     let e = dev_ev(ctx, STATE_TOOL, serial, json!({"serial": serial, "package": asked}))
         .result(json!({"resumed": stack.resumed, "tasks": stack.tasks, "app": app}))
         .summary(summary)
         .limitations(lims)
-        .coverage(Coverage::complete(stack.tasks.len() as u64))
+        .coverage(coverage)
         .build()?;
     Ok(ToolOutput::evidence(e))
+}
+
+fn format_summary(stack: &android_state::ActivityStack, app: &Value) -> String {
+    match (&stack.resumed, app) {
+        (Some(r), Value::Object(a)) => {
+            let pkg = a.get("package").and_then(Value::as_str).unwrap_or_default();
+            let running = match a.get("running").and_then(Value::as_bool) {
+                Some(true) => "running",
+                Some(false) => "not running",
+                None => "running state unknown",
+            };
+            let perms_text = match a.get("granted_count").and_then(Value::as_u64) {
+                Some(n) => format!("{n} permission(s) granted"),
+                None => match a.get("observed_granted_count").and_then(Value::as_u64).unwrap_or(0) {
+                    0 => "permissions unknown (incomplete package listing)".into(),
+                    n => format!("at least {n} permission(s) granted (incomplete package listing)"),
+                },
+            };
+            format!("{} is on screen; {} task(s). {pkg}: {running}, {perms_text}.", r.class, stack.tasks.len())
+        }
+        (Some(r), _) => format!("{} is on screen; {} task(s).", r.class, stack.tasks.len()),
+        (None, _) => format!("No activity is on screen; {} task(s).", stack.tasks.len()),
+    }
 }
 
 #[cfg(test)]
@@ -195,5 +225,46 @@ mod tests {
     fn it_needs_adb() {
         let (e, _d) = engine(true, false);
         assert_eq!(call_err(&e, STATE_TOOL, json!({"serial": "emulator-5554"})).code, ErrorCode::EngineMissing);
+    }
+
+    #[test]
+    fn summary_distinguishes_complete_and_incomplete_permission_inventories() {
+        let stack = android_state::ActivityStack {
+            resumed: Some(android_state::ActivityRef {
+                component: "com.example.app/.Main".into(),
+                package: "com.example.app".into(),
+                class: "com.example.app.Main".into(),
+                task: Some(1),
+            }),
+            tasks: vec![],
+            truncated: false,
+        };
+        let incomplete_zero = json!({
+            "package": "com.example.app",
+            "running": true,
+            "granted_count": null,
+            "observed_granted_count": 0,
+        });
+        let s1 = format_summary(&stack, &incomplete_zero);
+        assert!(s1.contains("permissions unknown"), "{s1}");
+        assert!(!s1.contains("0 permission(s) granted"), "{s1}");
+
+        let incomplete_partial = json!({
+            "package": "com.example.app",
+            "running": true,
+            "granted_count": null,
+            "observed_granted_count": 2,
+        });
+        let s2 = format_summary(&stack, &incomplete_partial);
+        assert!(s2.contains("at least 2 permission(s) granted"), "{s2}");
+
+        let complete = json!({
+            "package": "com.example.app",
+            "running": false,
+            "granted_count": 0,
+            "observed_granted_count": 0,
+        });
+        let s3 = format_summary(&stack, &complete);
+        assert!(s3.contains("0 permission(s) granted"), "{s3}");
     }
 }

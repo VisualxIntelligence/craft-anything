@@ -390,7 +390,7 @@ fn valid_dex_size(data: &[u8], off: usize) -> Option<usize> {
     let expected_header = if versioned_magic(w, b"dex\n") {
         0x70u32
     } else if versioned_magic(w, b"cdex") {
-        0x7cu32
+        0x88u32
     } else {
         return None;
     };
@@ -777,7 +777,7 @@ mod tests {
     fn a_vdex_says_how_many_dex_files_it_covers_and_holds() {
         // First DEX carries a literal `cdex001\0` string in its payload; it must not be double-counted.
         let dex1 = fake_dex(b"dex\n039\0", 0x70, b"literal cdex001\0 inside string pool");
-        let dex2 = fake_dex(b"cdex001\0", 0x7c, &[0; 16]);
+        let dex2 = fake_dex(b"cdex001\0", 0x88, &[0; 16]);
         let dex = [dex1.as_slice(), &[0; 8], dex2.as_slice()].concat();
         let v = parse_vdex(&vdex027(&[(0, &[1, 0, 0, 0, 2, 0, 0, 0]), (1, &dex), (2, b"deps")])).unwrap();
         let ArtFile::Vdex { version, sections, dex_files, embedded_dex, warnings, .. } = v else { panic!() };

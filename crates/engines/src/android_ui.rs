@@ -341,6 +341,7 @@ fn capped(s: String) -> (String, bool) {
 fn node(id: usize, parent: Option<usize>, depth: usize, attrs: &str) -> UiNode {
     let mut n = UiNode { id, parent, depth, ..UiNode::default() };
     let mut text = String::new();
+    let mut raw_content_desc_secret = false;
     for (key, value) in Attrs::new(attrs).take(64) {
         let flag = value == "true";
         let mut keep = |slot: &mut String, value: String| {
@@ -352,7 +353,13 @@ fn node(id: usize, parent: Option<usize>, depth: usize, attrs: &str) -> UiNode {
             "class" => keep(&mut n.class, value),
             "package" => keep(&mut n.package, value),
             "resource-id" => keep(&mut n.resource_id, value),
-            "content-desc" => keep(&mut n.content_desc, value),
+            "content-desc" => {
+                // Classify the full description before `capped` truncates it at `MAX_VALUE`,
+                // so a secret keyword past the cap still marks editable fields as secret.
+                let desc_lower = value.to_lowercase();
+                raw_content_desc_secret = crate::android_walk::SECRET_WORDS.iter().any(|w| desc_lower.contains(w));
+                keep(&mut n.content_desc, value);
+            }
             "hint" => keep(&mut n.hint, value),
             "text" => keep(&mut text, value),
             "bounds" => n.bounds = parse_bounds(&value),
@@ -370,13 +377,10 @@ fn node(id: usize, parent: Option<usize>, depth: usize, attrs: &str) -> UiNode {
         }
     }
     // Attributes come in any order, so the text is decided only once class and `password` are known.
-    // Classify `content_desc` for secret keywords BEFORE unconditionally redacting it on password
-    // and editable fields so populated PIN/code fields stay classified as secret without ever
-    // exposing raw accessibility descriptions (which apps often echo typed text into).
+    // Raw accessibility descriptions are cleared on password and editable fields (apps often echo
+    // typed text into `content-desc`), while `looks_secret` keeps the pre-truncation classification.
     if n.password || is_editable(&n.class) {
-        let desc_lower = n.content_desc.to_lowercase();
-        let desc_secret = crate::android_walk::SECRET_WORDS.iter().any(|w| desc_lower.contains(w));
-        n.looks_secret = n.password || desc_secret;
+        n.looks_secret = n.password || raw_content_desc_secret;
         n.text_hidden = !text.is_empty() || !n.content_desc.is_empty();
         n.content_desc.clear();
     } else {
@@ -630,5 +634,21 @@ mod tests {
         assert!(search.text.is_empty() && search.content_desc.is_empty() && search.label.is_empty() && search.text_hidden);
         let serialized = serde_json::to_string(&t).unwrap();
         assert!(!serialized.contains("4829") && !serialized.contains("coffee"));
+    }
+
+    #[test]
+    fn secret_keyword_past_max_value_in_content_desc_still_flags_editable_field() {
+        let pad = "a".repeat(MAX_VALUE + 32);
+        let dump = format!(
+            "<hierarchy>{}{}</hierarchy>",
+            n(&format!("class=\"android.widget.EditText\" password=\"false\" content-desc=\"{pad} PIN: 9102\" text=\"9102\""), ""),
+            n(&format!("class=\"android.widget.EditText\" password=\"false\" content-desc=\"{pad} Notes: hello\" text=\"hello\""), ""),
+        );
+        let t = parse(&dump).unwrap();
+        assert!(t.nodes[0].looks_secret, "PIN keyword beyond MAX_VALUE must still classify as secret");
+        assert!(t.nodes[0].content_desc.is_empty() && t.nodes[0].text.is_empty() && t.nodes[0].text_hidden);
+        assert!(!t.nodes[1].looks_secret, "long ordinary description must remain unflagged");
+        let serialized = serde_json::to_string(&t).unwrap();
+        assert!(!serialized.contains("9102") && !serialized.contains("hello"));
     }
 }

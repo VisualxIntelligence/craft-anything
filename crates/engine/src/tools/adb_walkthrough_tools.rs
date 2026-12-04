@@ -288,11 +288,28 @@ struct Walk {
 /// Expected screen state at the end of a saved walkthrough before appending new steps.
 struct AppendCheck {
     package: Option<String>,
-    controls: std::collections::BTreeSet<String>,
+    /// Sorted `(control_name_with_id, bounds)` for every actionable control on the saved screen.
+    controls: Vec<(String, Option<[i32; 4]>)>,
 }
 
-/// Load the last saved capture's package and actionable controls so append mode can verify the
-/// device is still on the exact saved screen before dispatching input.
+/// Sorted list of `(name_with_id, bounds)` for every actionable control in `tree`, so append
+/// continuity detects both control changes and moved or swapped controls before sending input.
+fn control_layout_signature(tree: &Value) -> Vec<(String, Option<[i32; 4]>)> {
+    let mut out: Vec<(String, Option<[i32; 4]>)> = acted_on(tree, true)
+        .map(|(name, n)| {
+            let bounds = n.get("bounds").and_then(|b| {
+                let edge = |k: &str| b.get(k).and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok());
+                Some([edge("left")?, edge("top")?, edge("right")?, edge("bottom")?])
+            });
+            (name, bounds)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Load the last saved capture's package and actionable controls (with bounds) so append mode can
+/// verify the device is still on the exact saved screen before dispatching input.
 fn load_append_check(dir: &Path, doc: &Value) -> Result<AppendCheck, ToolError> {
     let last = doc
         .get("captures")
@@ -303,13 +320,21 @@ fn load_append_check(dir: &Path, doc: &Value) -> Result<AppendCheck, ToolError> 
         .ok_or_else(|| ToolError::invalid("Cannot append: the last saved capture has no readable controls file to verify screen continuity."))?;
     let saved_tree: Value = serde_json::from_slice(&read_capped(&controls_path, MAX_SAVED)?)
         .map_err(|e| ToolError::invalid(format!("Cannot append: the last saved capture's controls file is not readable JSON: {e}")))?;
-    let package = last.get("package").and_then(Value::as_str).map(str::to_string);
-    let controls = craft_anything_engines::android_walk::controls(&saved_tree);
+    let package = last
+        .get("package")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| craft_anything_engines::android_walk::package(&saved_tree).map(str::to_string));
+    let controls = control_layout_signature(&saved_tree);
     Ok(AppendCheck { package, controls })
 }
 
-/// Verify that `live` matches the saved screen's package and actionable controls.
+/// Verify that `live` matches the saved screen's package, actionable controls, and control positions.
 fn verify_append_screen(expected: &AppendCheck, live: &UiTree) -> Result<(), ToolError> {
+    if live.incomplete || live.dropped > 0 {
+        return Err(ToolError::invalid("Cannot append: the device's current UI tree is incomplete, so screen continuity cannot be verified.")
+            .with_remediation("Wait for the screen to settle or start a new recording."));
+    }
     let live_pkg = live.nodes.iter().map(|n| n.package.as_str()).find(|s| !s.is_empty());
     if let Some(pkg) = expected.package.as_deref()
         && live_pkg != Some(pkg)
@@ -321,18 +346,20 @@ fn verify_append_screen(expected: &AppendCheck, live: &UiTree) -> Result<(), Too
         .with_remediation("Return the device to the saved screen or start a new recording."));
     }
     let live_val = serde_json::to_value(live).unwrap_or(Value::Null);
-    let live_controls = craft_anything_engines::android_walk::controls(&live_val);
+    let live_controls = control_layout_signature(&live_val);
     if live_controls != expected.controls {
-        return Err(ToolError::invalid("Cannot append: the device screen's controls no longer match the last saved capture.")
+        return Err(ToolError::invalid("Cannot append: the device screen's controls or positions no longer match the last saved capture.")
             .with_remediation("Restore the saved screen on the device or start a new recording."));
     }
     Ok(())
 }
 
 /// Whether `tree` proves that no secret or hidden-text field remains visible on screen.
+/// Requires a complete dump with no dropped nodes and at least one usable screen node.
 fn screen_clear_of_secrets(tree: Option<&UiTree>) -> bool {
     let Some(t) = tree else { return false };
-    !t.incomplete && t.dropped == 0 && !t.nodes.iter().any(|n| looks_secret(n) || n.text_hidden)
+    let has_usable = t.nodes.iter().any(|n| !n.class.is_empty() || !n.package.is_empty() || n.bounds.is_some());
+    !t.incomplete && t.dropped == 0 && has_usable && !t.nodes.iter().any(|n| looks_secret(n) || n.text_hidden)
 }
 
 /// Send `steps` one by one, capturing the screen before the first and after each but a wait.
@@ -409,8 +436,9 @@ fn walk(
                     }) {
                         Ok(live) => tree = Some(live),
                         Err(e) => {
-                            stopped = Some(json!({"at_step": i.saturating_add(1), "reason": e.message}));
-                            break;
+                            // No shell command has run yet, so return the continuity error directly
+                            // and leave the original complete manifest untouched.
+                            return Err(e);
                         }
                     }
                 }
@@ -795,8 +823,10 @@ fn compare_capture(old_dir: &Path, old: Option<&Value>, new_dir: &Path, new: &Va
     let (old_png, new_png) = (picture(old_dir, old), picture(new_dir, new));
     // Where the controls both have sit, as shares of each screen, so densities compare.
     let size = |png: &Option<Vec<u8>>, tree: &Option<Value>| png.as_deref().and_then(png_size).or_else(|| tree.as_ref().and_then(tree_size));
+    // Skip layout matching when either tree is partial so omitted duplicate controls cannot pair
+    // with the wrong sibling and create false movement reports.
     let moved = match (&old_tree, &new_tree) {
-        (Some(a), Some(b)) => compare_layout(a, b, !other_app, size(&old_png, &old_tree), size(&new_png, &new_tree)),
+        (Some(a), Some(b)) if old_complete && new_complete => compare_layout(a, b, !other_app, size(&old_png, &old_tree), size(&new_png, &new_tree)),
         _ => None,
     };
     let picture_bytes_identical = match (&old_png, &new_png) {
@@ -1323,5 +1353,81 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::EngineMissing);
+    }
+
+    #[test]
+    fn append_screen_check_rejects_moved_or_swapped_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = android_ui::parse(
+            "<hierarchy>\
+                <node class=\"android.widget.Button\" package=\"com.me.app\" resource-id=\"com.me.app:id/a\" text=\"Item\" clickable=\"true\" bounds=\"[0,100][200,200]\" />\
+                <node class=\"android.widget.Button\" package=\"com.me.app\" resource-id=\"com.me.app:id/b\" text=\"Item\" clickable=\"true\" bounds=\"[0,300][200,400]\" />\
+            </hierarchy>",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("step-00.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
+        let doc = json!({"captures": [{"index": 0, "package": "com.me.app", "controls": "step-00.json"}]});
+        let expected = load_append_check(dir.path(), &doc).unwrap();
+
+        // Identical screen passes.
+        assert!(verify_append_screen(&expected, &saved).is_ok());
+
+        // Same kind and label, but moved position: rejected.
+        let moved = android_ui::parse(
+            "<hierarchy>\
+                <node class=\"android.widget.Button\" package=\"com.me.app\" resource-id=\"com.me.app:id/a\" text=\"Item\" clickable=\"true\" bounds=\"[0,150][200,250]\" />\
+                <node class=\"android.widget.Button\" package=\"com.me.app\" resource-id=\"com.me.app:id/b\" text=\"Item\" clickable=\"true\" bounds=\"[0,300][200,400]\" />\
+            </hierarchy>",
+        )
+        .unwrap();
+        assert_eq!(verify_append_screen(&expected, &moved).unwrap_err().code, ErrorCode::BadInput);
+
+        // Swapped controls with same kind and label: rejected.
+        let swapped = android_ui::parse(
+            "<hierarchy>\
+                <node class=\"android.widget.Button\" package=\"com.me.app\" resource-id=\"com.me.app:id/b\" text=\"Item\" clickable=\"true\" bounds=\"[0,100][200,200]\" />\
+                <node class=\"android.widget.Button\" package=\"com.me.app\" resource-id=\"com.me.app:id/a\" text=\"Item\" clickable=\"true\" bounds=\"[0,300][200,400]\" />\
+            </hierarchy>",
+        )
+        .unwrap();
+        assert_eq!(verify_append_screen(&expected, &swapped).unwrap_err().code, ErrorCode::BadInput);
+    }
+
+    #[test]
+    fn empty_ui_dump_does_not_clear_secret_suppression() {
+        let empty = android_ui::parse("<hierarchy></hierarchy>").unwrap();
+        assert!(!empty.incomplete && empty.dropped == 0 && empty.nodes.is_empty());
+        assert!(!screen_clear_of_secrets(Some(&empty)), "empty UI dump must not clear screenshot suppression");
+
+        let clean =
+            android_ui::parse("<hierarchy><node class=\"android.widget.Button\" package=\"com.me.app\" text=\"Home\" bounds=\"[0,0][100,100]\" /></hierarchy>")
+                .unwrap();
+        assert!(screen_clear_of_secrets(Some(&clean)), "populated complete non-secret screen clears suppression");
+    }
+
+    #[test]
+    fn partial_replay_tree_skips_layout_movement_comparison() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recorded = layout_capture(a.path(), Some((1080, 2400)), &[("Row", [0, 240, 1080, 480]), ("Row", [0, 480, 1080, 720])]);
+        // Partial replay omits the first Row and keeps the second Row at its original position.
+        std::fs::write(
+            b.path().join("step-01.json"),
+            serde_json::to_vec(&json!({
+                "incomplete": true,
+                "nodes": [{"class": "android.widget.Button", "resource_id": "", "label": "Row", "clickable": true, "bounds": {"left": 0, "top": 480, "right": 1080, "bottom": 720}}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(1080u32.to_be_bytes());
+        png.extend(2400u32.to_be_bytes());
+        std::fs::write(b.path().join("step-01.png"), png).unwrap();
+        let replayed = json!({"index": 1, "controls": "step-01.json", "screenshot": "step-01.png", "package": "app"});
+
+        let c = compare_capture(a.path(), Some(&recorded), b.path(), &replayed, true);
+        assert_eq!(c["layout_compared"].as_bool(), Some(false), "partial tree must skip layout matching: {c}");
+        assert!(c["controls_moved"].is_null());
+        assert!(c["limitations"].get("right").is_some(), "right limitation must be preserved: {c}");
     }
 }
