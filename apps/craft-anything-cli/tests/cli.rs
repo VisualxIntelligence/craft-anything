@@ -87,6 +87,28 @@ fn ai_request_rate_reads_changes_and_clears_an_api_backends_limit() {
     assert!(!std::fs::read_to_string(config.path().join("config.toml")).unwrap().contains("requests_per_minute"));
 }
 
+#[test]
+fn ai_token_rate_reads_changes_and_clears_an_api_backends_limit() {
+    let config = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| cli(args, config.path());
+    assert!(run(&["ai", "add", "Local", "--kind", "openai_compatible", "--model", "test"]).success);
+    assert!(run(&["ai", "add", "Claude Code", "--kind", "agent_cli", "--model", "claude-code"]).success);
+    let read_rate = || {
+        let output = run(&["ai", "token-rate", "Local", "--format", "json"]);
+        assert!(output.success);
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["tokens_per_minute"].clone()
+    };
+    assert_eq!(read_rate(), Value::Null);
+    assert!(run(&["ai", "token-rate", "Local", "100000"]).success);
+    assert_eq!(read_rate(), 100000);
+    assert!(!run(&["ai", "token-rate", "Claude Code", "100000"]).success);
+    assert!(!run(&["ai", "token-rate", "Unknown", "100000"]).success);
+    assert_eq!(read_rate(), 100000);
+    assert!(run(&["ai", "token-rate", "Local", "0"]).success);
+    assert_eq!(read_rate(), Value::Null);
+    assert!(!std::fs::read_to_string(config.path().join("config.toml")).unwrap().contains("tokens_per_minute"));
+}
+
 /// R5.4: an API backend's tool list is shown beside what Auto works out to there, changed, and
 /// cleared back to Auto; agent apps and unknown lists are refused.
 #[test]

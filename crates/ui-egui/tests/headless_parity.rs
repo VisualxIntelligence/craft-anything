@@ -136,6 +136,7 @@ const ACTIONS: &[Action] = &[
     a("pick_model",          "list the models an AI can use",                  Cli("ai model <name>")),
     a("set_model",           "change the model an AI uses",                    Cli("ai model <name> <model>")),
     a("set_requests_per_minute", "set an API backend's request rate",            Cli("ai request-rate <name> <requests-per-minute>")),
+    a("set_tokens_per_minute",   "set an API backend's token rate",              Cli("ai token-rate <name> <tokens-per-minute>")),
     a("set_tool_list",       "choose an API builder's tool list",              Cli("ai tools <name> <auto|lean|full>")),
     a("set_effort",          "change how hard an AI thinks",                   Cli("ai effort <name> <level>")),
     a("pick_agent_model",    "list an agent's visible models and thinking depths", Tool(&["ai_models_list"])),

@@ -748,7 +748,10 @@ been run live.
       — PR #1841; claimed: rudycelekli, branch feature/r5.4-request-rate-setting
 - [x] Say in the feed when a build is waiting for its turn (#668)
       — claimed: justinjohn0306, branch feature/r5.4-say-when-a-request-waits
-- [ ] A tokens-per-minute limit isn't covered by the request pacing (#668)
+- [x] A tokens-per-minute limit on the same pacing (#668): `tokens_per_minute` waits while
+      tokens a turn reports are at the cap, shared by every conversation on that API backend.
+      A turn that reports no tokens does not spend it. Not run against a live provider
+      — claimed: javapriyan, branch feature/r5.4-tokens-per-minute
 - [x] Find LM Studio on another port (#73): the port in its settings file (when it is there) and
       the ports 1235-1239 are probed like the usual servers; OpenCode's own `baseURL`s were already
       read (#83)

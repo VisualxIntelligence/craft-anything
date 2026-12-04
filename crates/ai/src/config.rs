@@ -13,6 +13,9 @@
 //! context_tokens = 120000
 //! # For a service that limits requests: wait so that no more than this many are sent a minute.
 //! requests_per_minute = 60
+//! # For a service that limits tokens: wait while reported tokens in the last minute are at the cap.
+//! # A turn that reports no tokens does not spend this budget.
+//! tokens_per_minute = 100000
 //! # Which tools a builder on it is offered: auto (the default), lean or full.
 //! tools = "auto"
 //!
@@ -131,6 +134,12 @@ pub struct BackendOptions {
     /// for two a second). Requests wait their turn. Omitted or zero sends them as they come.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requests_per_minute: Option<u32>,
+    /// API backends: the most tokens a minute of reported use, for a service that limits them.
+    /// Each turn's reported input, output and cache tokens count. A turn that reports none does
+    /// not spend this budget, so a backend which omits usage is not held back by it. Omitted or
+    /// zero does not cap tokens. The request cap still applies on its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens_per_minute: Option<u32>,
     /// Which tools a builder on it is offered ([`ToolList`]). Omitted is Auto.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<ToolList>,
@@ -462,6 +471,7 @@ mod tests {
         a.options.fallbacks_enabled = Some(false);
         a.options.context_tokens = Some(120_000);
         a.options.requests_per_minute = Some(60);
+        a.options.tokens_per_minute = Some(100_000);
         c.upsert(a);
         c.upsert(entry("Local", BackendKind::OpenaiCompatible));
         c.roles.insert("reviewer".into(), "Local".into());
@@ -476,6 +486,7 @@ mod tests {
         assert!(text.contains("effort = \"high\""), "{text}");
         assert!(text.contains("context_tokens = 120000"), "{text}");
         assert!(text.contains("requests_per_minute = 60"), "{text}");
+        assert!(text.contains("tokens_per_minute = 100000"), "{text}");
     }
 
     #[test]

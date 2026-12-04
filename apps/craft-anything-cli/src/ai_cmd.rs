@@ -123,6 +123,9 @@ pub enum AiCommand {
     },
     /// Show or change an API backend's requests per minute. Zero removes the limit.
     RequestRate { name: String, requests_per_minute: Option<u32> },
+    /// Show or change an API backend's tokens per minute. Zero removes the limit. A turn that
+    /// reports no tokens does not spend it.
+    TokenRate { name: String, tokens_per_minute: Option<u32> },
     /// Show or choose the tools a builder on an API backend is offered: auto, lean (building only)
     /// or full (every tool). Auto gives a local model the lean list below a 64k window and every
     /// tool from there; a paid service always gets every tool.
@@ -550,6 +553,19 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
             match result {
                 Ok(rate) => {
                     emit(&json!({"name": name, "requests_per_minute": rate}), f);
+                    0
+                }
+                Err(e) => fail(&e, f),
+            }
+        }
+        AiCommand::TokenRate { name, tokens_per_minute } => {
+            let result = match tokens_per_minute {
+                Some(rate) => hub.set_tokens_per_minute(name, *rate),
+                None => hub.tokens_per_minute(name),
+            };
+            match result {
+                Ok(rate) => {
+                    emit(&json!({"name": name, "tokens_per_minute": rate}), f);
                     0
                 }
                 Err(e) => fail(&e, f),

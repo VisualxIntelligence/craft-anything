@@ -1060,6 +1060,28 @@ impl AiHub {
         Ok(requested)
     }
 
+    /// The token cap for a configured API backend. No cap means reported tokens are not paced.
+    pub fn tokens_per_minute(&self, name: &str) -> Result<Option<u32>, ToolError> {
+        let entry = self.entry(name)?;
+        Self::api_request_rate(&entry)?;
+        Ok(entry.options.tokens_per_minute.filter(|rate| *rate != 0))
+    }
+
+    /// Change the token cap for future conversations. Zero removes the setting.
+    pub fn set_tokens_per_minute(&self, name: &str, rate: u32) -> Result<Option<u32>, ToolError> {
+        let mut config = self.config_to_change()?;
+        let entry = config.backends.iter_mut().find(|entry| entry.config.name == name).ok_or_else(|| {
+            ToolError::invalid(format!("No AI backend named {name:?}")).with_remediation("See `craft-anything-cli ai list`, or add one in Settings → AI.")
+        })?;
+        Self::api_request_rate(entry)?;
+        let requested = Some(rate).filter(|rate| *rate != 0);
+        if entry.options.tokens_per_minute != requested {
+            entry.options.tokens_per_minute = requested;
+            self.save_config(&config)?;
+        }
+        Ok(requested)
+    }
+
     /// The tools a builder on this API backend is offered, and whether Auto here depends on the
     /// model's window (a local model) rather than offering every tool (a paid service).
     pub fn tool_list(&self, name: &str) -> Result<(ToolList, bool), ToolError> {
@@ -1394,9 +1416,14 @@ impl AiHub {
             Some(t) => Box::new(Tunneled { inner: model, _tunnel: t }) as Box<dyn ChatModel>,
             None => model,
         };
-        let model = match pace::gap(e.options.requests_per_minute) {
-            Some(gap) => Box::new(pace::Paced { inner: model, backend: c.name.clone(), gap }) as Box<dyn ChatModel>,
-            None => model,
+        let gap = pace::gap(e.options.requests_per_minute);
+        let tokens = pace::token_cap(e.options.tokens_per_minute);
+        let model = match (gap, tokens) {
+            (None, None) => model,
+            (gap, tokens) => {
+                Box::new(pace::Paced { inner: model, backend: c.name.clone(), gap: gap.unwrap_or_default(), tokens_per_minute: tokens, window: pace::MINUTE })
+                    as Box<dyn ChatModel>
+            }
         };
         Ok(ModelSlot {
             name: c.name.clone(),

@@ -314,6 +314,15 @@ impl CraftApp {
         })
     }
 
+    /// Hold an API backend's requests while its reported tokens are at the configured cap.
+    pub fn set_tokens_per_minute(&mut self, name: &str, rate: u32) -> u64 {
+        let (hub, name) = (self.hub.clone(), name.to_string());
+        self.jobs.spawn(tr("Set token rate"), false, move |_| {
+            hub.set_tokens_per_minute(&name, rate).map_err(|e| e.message)?;
+            Ok(crate::backends(&hub))
+        })
+    }
+
     /// The tools future builders on an API backend are offered. Returns the job, so Settings can wait for it.
     pub fn set_tool_list(&mut self, name: &str, list: craft_anything_ai::ToolList) -> u64 {
         let (hub, name) = (self.hub.clone(), name.to_string());

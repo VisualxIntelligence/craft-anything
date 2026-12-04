@@ -11,6 +11,7 @@ Drag to change the height
 Choose another AI
 Requests per minute
 Set request rate
+Set token rate
 Set to 0 for no limit.
 Enter a whole number, or 0 for no limit.
 Builder's tools
