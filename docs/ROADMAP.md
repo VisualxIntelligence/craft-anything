@@ -510,14 +510,24 @@ Every round spends the person's money or quota. One that can't do anything shoul
       own; otherwise tokens only, saying why — PR #2236
 - [ ] The Try again line is kept in memory only: after a restart the error card has no line, and
       the CLI and MCP see each turn's `TurnDone` but no run total
-- [ ] **decision** Whether a build gets a token or cost limit of its own, beyond rounds and that
-      stop (#399): a model that changes code without ever running a build isn't caught by it.
-      One shape: price each builder turn before it runs, as asset calls already are
-      (`AssetProvider::estimate` against the project's asset budget, $5 by default), and stop at
-      a limit the person sets. That price is an estimate, so a limit that holds reserves each
-      turn's input and output allowance, counts calls in flight, in parallel and retried, and
-      settles against what the turn used; a turn whose use isn't known doesn't count as money
-      left. R2.12's limits per asset type (from #503) wait on this
+- [x] **decision** A spending limit on builds (#399): a model that changes code without ever
+      running a build isn't caught by the stops above. Decided: each project gets a spending
+      limit for builds billed to an API key, on by default at $10. Subscription and local-model
+      builds don't count against it (their estimates still show in the usage line). It stays
+      separate from the asset budget. Nobody's limit changes unseen: see "Choosing the limits"
+      below. R2.12's limits per asset type (from #503) now go ahead on this basis
+- [ ] The spending limit: `build_budget_usd` on the project (a manifest version step), a ToolSpec
+      to read and set it (an agent may only lower it, as with the asset budget), and a check
+      before each turn against what API keys were billed. At the limit, a card asks to raise it
+      or stop; under Auto mode the build stops and says why. With a limit set, a turn whose price
+      can't be known, or a key-billed turn that reported no use, stops and asks: it never counts
+      as money left
+- [ ] Hold the limit in each backend: the built-in API loop reserves each request's worst case
+      (estimated input plus `max_tokens`, compaction and retries included) in a per-project
+      ledger under a file lock (builds run in their own process, #1972), and settles it against
+      the real cost. Claude Code on an API key gets the rest of the budget as
+      `--max-budget-usd`. Other agents are checked between turns, and the app says one turn may
+      go over
 - [ ] Check live that the stop fires on a real API-backend build and the message reads well. It
       fired on a local Ollama build (the same built-in loop) after two turns that changed nothing
       in `app/` ("The build stopped after two builder turns changed no files in app/…"); an
@@ -584,10 +594,35 @@ Every round spends the person's money or quota. One that can't do anything shoul
       with nothing new in the feed) is named in the feed after 10 minutes, with how long it has run
       and that Pause or Stop ends it, then every 30 minutes while it runs (`rebuild/long_step.rs`).
       Nothing is stopped - claimed: ilijachrchev, branch bugfix/2429-long-command-notice
-- [ ] **decision**: a time limit on the builder's own shell commands (#2429). Claude Code's Bash
-      tool has its own; other agents and the API loop's `build_command_run` differ, and a real
-      build or import can be long. Decide whether there is one, how long, whether the person can
-      change it, and what the builder is told when it fires
+- [x] **decision**: a time limit on the builder's own shell commands (#2429). Decided: one limit
+      wherever we run or set up the shell, 20 minutes when a command names none, and a ceiling
+      the person sets (default 2 hours, at most 8), per project with a default in Settings.
+      Claude Code's ceiling drops from 8 hours to 2, which is announced (see "Choosing the
+      limits" below). Agents whose shell we don't run get the feed notice only, and the app says
+      so
+- [ ] The command limit: the ceiling feeds `build_command_run`'s clamp (default 10 min becomes
+      20) and Claude Code's `BASH_DEFAULT_TIMEOUT_MS` / `BASH_MAX_TIMEOUT_MS`. A command that
+      times out tells the builder how long it ran, that it may ask for up to the ceiling if the
+      work is real, and that a search of the whole disk, a watcher or a server never ends.
+      `grants.rs` records, for each agent, whether its shell is limited by us, by itself, or not
+      at all
+- [ ] **Choosing the limits** (both limits, a default each changes for people already using
+      the app):
+      the first-run screens get a Limits step after "Who builds" (the spending limit only for an
+      API-key builder), which sets the Settings defaults. A new project shows a card before its
+      first build with the limits it will use, **Start** and **Change**, on every new project
+      until "Use these for every new project" is ticked; Settings › Builds has the same choice
+      ("Show the limits before a new project's first build"), so ticking it can be undone. Under
+      Auto mode a feed line names them instead. An existing project gets a one-time card on its
+      first build after the update: whatever pays for the builder, it says the command ceiling is
+      now 2 hours and where to raise it; for an API-key builder it also offers the spending limit
+      (**$10**, **Another amount**, **No limit**). Both limits show on the project page. English
+      strings only
+- [ ] Notes on changes people will notice: a `docs/changes/` fragment per behaviour change (what
+      changed, why, how to change it back), `cargo xtask changes` to gather them into a "Changes
+      you'll notice" section at the top of a release's notes, and a check that fails a PR
+      changing a default in `settings.rs` or the manifest without a fragment. Both limits ship
+      with one
 - [ ] Watch a real long build step (a Claude Code subagent's `find /` on Windows, as in #2429) and
       check the note appears once, names the command, and stops after Pause
 
