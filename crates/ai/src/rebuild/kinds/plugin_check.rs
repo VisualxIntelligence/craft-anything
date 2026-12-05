@@ -1,7 +1,8 @@
 //! Checks from WASM plugins (`craft-anything:plugin/checks`), run after a kind's own checks. A
 //! plugin can't read files, so it gets the build as JSON: every file's path and size, and the text
-//! of the files with the extensions it asked for (capped). A plugin that fails to run doesn't fail
-//! the build: its result passes with a note saying why, so the builder isn't sent to fix it.
+//! of the files with the extensions it asked for (capped). A plugin that fails to run, or answers
+//! without a verdict, neither fails the build nor passes it: its result is "could not run", with a
+//! note saying why, so the builder isn't sent to fix it and nothing claims the build was checked.
 
 use super::*;
 use craft_anything_engine::wasm_plugins::PluginCheck;
@@ -52,13 +53,19 @@ impl PluginJudge {
     fn judge(&self, ws: &Workspace, round: u32) -> CheckResult {
         let build = build_json(ws, self.kind, round, &self.check.extensions);
         match self.check.run(&build) {
+            // An answer without a verdict inspected nothing: it didn't run, however it ended.
+            Ok(v) if v.get("passed").and_then(Value::as_bool).is_none() => CheckResult::could_not_run(
+                self.check.id,
+                round,
+                format!("The {} check couldn't run: it answered without a passed/failed verdict.", self.check.title),
+            ),
             Ok(v) => {
                 let passed = v.get("passed").and_then(Value::as_bool).unwrap_or(false);
                 let summary = v.get("summary").and_then(Value::as_str).unwrap_or(if passed { "Passed." } else { "Didn't pass." });
                 let similarity = v.get("similarity").and_then(Value::as_f64).filter(|s| s.is_finite()).map(|s| s.clamp(0.0, 100.0));
                 CheckResult { similarity, ..CheckResult::new(self.check.id, round, passed, format!("{}: {summary}", self.check.title)) }
             }
-            Err(e) => CheckResult::new(self.check.id, round, true, format!("The {} check couldn't run: {}", self.check.title, e.message)),
+            Err(e) => CheckResult::could_not_run(self.check.id, round, format!("The {} check couldn't run: {}", self.check.title, e.message)),
         }
     }
 }
@@ -136,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_that_fails_to_run_doesnt_fail_the_build() {
+    fn a_plugin_that_fails_to_run_is_reported_as_could_not_run() {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Game", "A snake game", TargetRef::None).unwrap();
         let judge = |answer: Result<Value, ToolError>| {
@@ -144,8 +151,12 @@ mod tests {
             PluginJudge { check: Arc::new(check), kind: "game" }
         };
         let r = judge(Ok(json!({"passed": false, "similarity": 140, "summary": "No title screen."}))).judge(&ws, 1);
-        assert_eq!((r.passed, r.similarity, r.note.as_str()), (false, Some(100.0), "Style: No title screen."));
+        assert_eq!((r.passed(), r.similarity, r.note.as_str()), (false, Some(100.0), "Style: No title screen."));
         let r = judge(Err(ToolError::invalid("boom"))).judge(&ws, 1);
-        assert!(r.passed && r.similarity.is_none() && r.note.contains("couldn't run: boom"), "{r:?}");
+        assert!(r.state == CheckState::CouldNotRun && r.similarity.is_none() && r.note.contains("couldn't run: boom"), "{r:?}");
+        assert!(!r.good(0.0), "a check that didn't run never counts as good");
+        // An answer with no verdict inspected nothing, even though the plugin returned normally.
+        let r = judge(Ok(json!({"summary": "Looks fine."}))).judge(&ws, 1);
+        assert!(r.state == CheckState::CouldNotRun && !r.good(0.0), "{r:?}");
     }
 }

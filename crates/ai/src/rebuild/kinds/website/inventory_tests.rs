@@ -58,7 +58,7 @@ fn an_interrupted_state_study_does_not_block_later_checks() {
     assert!(!note.contains("can't read"), "the unfinished desktop study must not hide the completed phone study: {note}");
     let checks = check_worker(&ws, false).run_checks(&ws, &WebsiteKind, 1).unwrap();
     assert_eq!(checks.len(), 1);
-    assert!(!checks[0].passed && checks[0].note.contains("No built site"));
+    assert!(!checks[0].passed() && checks[0].note.contains("No built site"));
     assert_eq!(std::fs::read(path).unwrap(), captured);
 }
 
@@ -118,7 +118,7 @@ fn absent_optional_records_and_empty_recorded_states_still_work() {
     assert_eq!(brief(&ws), HOW_TO_RUN);
     let checks = check_worker(&ws, false).run_checks(&ws, &WebsiteKind, 1).unwrap();
     assert_eq!(checks.len(), 1);
-    assert!(!checks[0].passed && checks[0].note.contains("No built site"));
+    assert!(!checks[0].passed() && checks[0].note.contains("No built site"));
 }
 
 #[test]

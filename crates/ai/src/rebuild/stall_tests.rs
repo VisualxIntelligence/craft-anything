@@ -179,6 +179,88 @@ fn try_again_does_not_restart_a_build_that_never_works() {
     assert!(ws.manifest.not_working_checks <= NOT_WORKING_CHECK_LIMIT, "{}", ws.manifest.not_working_checks);
 }
 
+/// A kind whose one check always returns "could not run", as a check does when its runner is missing.
+struct NeverRuns;
+
+struct NeverRunsCheck;
+
+impl Check for NeverRunsCheck {
+    fn id(&self) -> &'static str {
+        "never-runs"
+    }
+    fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
+        Ok(CheckResult::could_not_run(self.id(), cx.round, "The test runner is missing."))
+    }
+}
+
+impl TargetKind for NeverRuns {
+    fn id(&self) -> &'static str {
+        "never-runs"
+    }
+    fn words(&self) -> KindWords {
+        KindWords { button: "Build it", icon: "code", ready: "It's ready", change_hint: "Ask for a change" }
+    }
+    fn detect(&self, _cx: &DetectCx) -> Option<u32> {
+        Some(1000)
+    }
+    fn default_stack(&self, _cx: &DetectCx) -> &'static str {
+        "Scripted stack"
+    }
+    fn goal(&self) -> &'static str {
+        "a scripted app"
+    }
+    fn checks(&self, _ws: &Workspace) -> Vec<Box<dyn Check>> {
+        vec![Box::new(NeverRunsCheck)]
+    }
+}
+
+/// A check that could not run is not a build that does not work: rounds of them never use up the
+/// allowance of failed ones, so Try again still checks once the checker is repaired.
+#[test]
+fn rounds_that_could_not_run_do_not_use_up_the_failed_build_allowance() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Unrunnable checks", "Build an app", TargetRef::None).unwrap();
+    ws.manifest.stack = "Scripted stack".into();
+    ws.save().unwrap();
+    let seen = Arc::new(Mutex::new(0));
+    let run = |ws: &mut Workspace, message: Option<&str>| {
+        let mut worker = check_worker(ws, false);
+        let slot = ModelSlot {
+            name: "Busy".into(),
+            model: Box::new(Busy { app: ws.app_dir(), turn: 0, seen: Arc::clone(&seen) }),
+            local: true,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 0,
+            tools: Default::default(),
+        };
+        let api = ApiConversation::start(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default()).unwrap();
+        let entry = crate::BackendEntry {
+            config: crate::BackendConfig {
+                name: "Busy".into(),
+                kind: BackendKind::OpenaiCompatible,
+                model: "busy".into(),
+                base_url: None,
+                ssh_host: None,
+                enabled: true,
+            },
+            options: Default::default(),
+        };
+        let mut kinds = KindRegistry::built_in();
+        kinds.register(Arc::new(NeverRuns));
+        let opts = RunOptions { message: message.map(str::to_string), continuing: message.is_none(), kinds, max_rounds: 6, ..RunOptions::default() };
+        worker.run(ws, entry, Some(api), None, super::super::KeptHistory::default(), &opts).unwrap_err()
+    };
+    run(&mut ws, Some("Build the app"));
+    let rounds = NOT_WORKING_CHECK_LIMIT as usize + 3;
+    for attempt in 0..rounds {
+        let error = run(&mut ws, None);
+        assert!(!error.message.contains("in a row"), "attempt {attempt}: Try again was refused: {error:?}");
+    }
+    assert_eq!(ws.manifest.not_working_checks, 0, "checks that could not run count nothing");
+    assert!(ws.manifest.checks.len() > rounds, "every Try again ran its check ({} results)", ws.manifest.checks.len());
+}
+
 /// A minimal kind that runs the real [`super::super::check::build_check`] against a test-controlled
 /// editor path without touching the host's installed engines.
 struct BuildOnlyKind {
@@ -437,8 +519,9 @@ fn own_project_build_check_separates_missing_tool_from_real_failure() {
     let failing = write_standin_tool(dir.path(), "failing-own-godot", "ERROR: own build failed", 1);
     worker.editor = Some(failing);
     let checks = worker.run_checks(&ws, &GameKind, 1).unwrap();
-    assert_eq!(checks.len(), 1);
-    assert!(!checks[0].passed && checks[0].note.contains("ERROR: own build failed"), "{checks:?}");
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[1].state, CheckState::Pending, "the tests wait on the build: {checks:?}");
+    assert!(!checks[0].passed() && checks[0].note.contains("ERROR: own build failed"), "{checks:?}");
 }
 
 /// #2178: `checks_with_a_retry_now` still retries transient check errors (such as a dropped
@@ -502,8 +585,21 @@ fn retry_policy_and_unchecked_build_remediation_cover_transient_and_cancelled_er
     };
     let checks = worker.checks_with_a_retry_now(&ws, &kind, 1).unwrap();
     assert_eq!(checks.len(), 1);
-    assert!(checks[0].passed);
+    assert!(checks[0].passed());
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "transient check error must retry once");
+
+    // A step that timed out is not tried again, and is recorded as not run, never as a failure.
+    let timeout_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let timeout_kind = ScriptedKind {
+        calls: Arc::clone(&timeout_calls),
+        outcomes: Mutex::new(std::collections::VecDeque::from([Err(ToolError::new(ErrorCode::TimedOut, "Couldn't run the tests: timed out"))])),
+    };
+    let err = worker.checks_with_a_retry_now(&ws, &timeout_kind, 1).unwrap_err();
+    assert_eq!(err.code, ErrorCode::TimedOut);
+    assert_eq!(timeout_calls.load(std::sync::atomic::Ordering::SeqCst), 1, "a timed-out check must not retry");
+    let kept = worker.kept_checks.lock().unwrap_or_else(PoisonError::into_inner).unfinished.clone();
+    assert_eq!(kept.iter().map(|c| c.state).collect::<Vec<_>>(), [CheckState::CouldNotRun], "{kept:?}");
+    worker.kept_checks.lock().unwrap_or_else(PoisonError::into_inner).unfinished.clear();
 
     // Cancellation stops immediately with no retry.
     let cancel_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -613,4 +709,43 @@ fn the_check_retry_returns_cancellation_unchanged_on_either_attempt() {
         assert_eq!(error, cancelled);
         assert_eq!(kind.errors.lock().unwrap().len(), 1, "cancellation must stop any remaining retry");
     }
+}
+
+/// A check that errors twice leaves the run with its results so far: the check as not run and the
+/// ones after it pending, so the counts cover all the expected work although the round gave up.
+#[test]
+fn a_round_that_errors_twice_records_the_check_not_run_and_the_rest_pending() {
+    struct ErrorsThenMore(RetryErrors);
+    impl TargetKind for ErrorsThenMore {
+        fn id(&self) -> &'static str {
+            "errors-then-more"
+        }
+        fn words(&self) -> KindWords {
+            NeverBuilt.words()
+        }
+        fn detect(&self, cx: &DetectCx) -> Option<u32> {
+            NeverBuilt.detect(cx)
+        }
+        fn default_stack(&self, cx: &DetectCx) -> &'static str {
+            NeverBuilt.default_stack(cx)
+        }
+        fn goal(&self) -> &'static str {
+            NeverBuilt.goal()
+        }
+        fn checks(&self, _ws: &Workspace) -> Vec<Box<dyn Check>> {
+            vec![Box::new(self.0.clone()), Box::new(NeverBuiltCheck)]
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(dir.path(), "Errors twice", "Build an app", TargetRef::None).unwrap();
+    let errors = [ToolError::invalid("The first check failed."), ToolError::invalid("The second check failed.")];
+    let kind = ErrorsThenMore(RetryErrors { errors: Arc::new(Mutex::new(errors.into())) });
+    let worker = check_worker(&ws, false);
+
+    let error = worker.checks_with_a_retry_now(&ws, &kind, 4).unwrap_err();
+
+    assert!(error.message.contains("couldn't be checked"), "{error:?}");
+    let unfinished = worker.kept_checks.lock().unwrap_or_else(PoisonError::into_inner).unfinished.clone();
+    let states: Vec<_> = unfinished.iter().map(|c| (c.check.as_str(), c.state, c.round)).collect();
+    assert_eq!(states, [("retry-error", CheckState::CouldNotRun, 4), ("never-built", CheckState::Pending, 4)], "{unfinished:?}");
 }

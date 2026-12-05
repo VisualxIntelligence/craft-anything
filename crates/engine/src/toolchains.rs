@@ -18,6 +18,17 @@ pub struct Toolchain {
     /// What its output says when no tests ran, which isn't a failure.
     #[serde(default)]
     pub no_tests: Vec<String>,
+    /// How to count the tests a run executed, from its output, when exit 0 can still mean none ran.
+    /// A line counts when it starts with one of these (after leading space); none: no count rule.
+    #[serde(default)]
+    pub count_lines: Vec<String>,
+    /// On a counted line, the number before each of these words is added up (`3 passed`, `1
+    /// failed`; `ignored` is left out, as it didn't run). None given: each counted line is one.
+    #[serde(default)]
+    pub count_words: Vec<String>,
+    /// A counted line that contains one of these ran nothing (`[no tests to run]`).
+    #[serde(default)]
+    pub count_skip: Vec<String>,
     /// The package.json script that is its tests. Whether there are any is then read from that
     /// file, as what a script prints can be about one it runs, and `no_tests` are whole scripts
     /// that are only placeholders.
@@ -127,6 +138,34 @@ fn scan_entries(dir: &Path, scan: Scan, candidate: impl Fn(std::fs::DirEntry) ->
 }
 
 impl Toolchain {
+    /// The tests `output` says were executed, summed over the whole run (every binary or package,
+    /// not each one), or None when this toolchain has no count rule. Zero means the run executed
+    /// none, even if it exited 0.
+    pub fn tests_executed(&self, output: &str) -> Option<u64> {
+        if self.count_lines.is_empty() {
+            return None;
+        }
+        let mut total = 0u64;
+        for line in output.lines().map(str::trim_start) {
+            if !self.count_lines.iter().any(|p| line.starts_with(p.as_str())) || self.count_skip.iter().any(|s| line.contains(s.as_str())) {
+                continue;
+            }
+            if self.count_words.is_empty() {
+                total = total.saturating_add(1);
+                continue;
+            }
+            let words: Vec<&str> = line.split(|c: char| c.is_whitespace() || c == ';' || c == ',').filter(|w| !w.is_empty()).collect();
+            for pair in words.windows(2) {
+                if self.count_words.iter().any(|w| w == pair[1])
+                    && let Ok(n) = pair[0].parse::<u64>()
+                {
+                    total = total.saturating_add(n);
+                }
+            }
+        }
+        Some(total)
+    }
+
     /// Whether one of the files that name it is in `dir`.
     pub fn is_in(&self, dir: &Path) -> bool {
         self.found_by.iter().any(|pattern| matching_files(dir, pattern, Scan::First).is_some_and(|f| !f.is_empty()))

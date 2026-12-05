@@ -277,6 +277,7 @@ impl Worker {
     /// Run the checks the kind asks for in this round, in order, then the WASM plugins' checks for
     /// this kind. One that fails stops the rest: a later check needs what an earlier one proved (a
     /// screenshot needs a build).
+    #[cfg(test)]
     pub(super) fn run_checks(&self, ws: &Workspace, kind: &dyn TargetKind, round: u32) -> Result<Vec<CheckResult>, ToolError> {
         self.run_checks_within(ws, kind, round, None)
     }
@@ -287,6 +288,22 @@ impl Worker {
     /// program runs watching [`CheckStop`]. Each check is said before it runs, as its own step, so
     /// a stall names the check it is in.
     pub(super) fn run_checks_within(&self, ws: &Workspace, kind: &dyn TargetKind, round: u32, limit: Option<Duration>) -> Result<Vec<CheckResult>, ToolError> {
+        match self.run_checks_partial(ws, kind, round, limit) {
+            (_, Some(e)) => Err(e),
+            (out, None) => Ok(out),
+        }
+    }
+
+    /// As [`Worker::run_checks_within`], but an error from a check comes with the results so far,
+    /// the check that errored recorded as not run and the ones after it as pending, so a caller
+    /// that gives up on the round can still record what it expected.
+    pub(super) fn run_checks_partial(
+        &self,
+        ws: &Workspace,
+        kind: &dyn TargetKind,
+        round: u32,
+        limit: Option<Duration>,
+    ) -> (Vec<CheckResult>, Option<ToolError>) {
         let until = limit.map(|l| Instant::now() + l);
         // The check reads a stand-in backend from the start of its recording, whatever the builder
         // wrote to it before, and says how many writes it refused, since those changed nothing.
@@ -301,14 +318,16 @@ impl Worker {
         // A check that doesn't run in this run leaves no result, and isn't numbered or named.
         let checks: Vec<Box<dyn Check>> = all.into_iter().chain(plugin_checks).filter(|c| c.applies(&cx)).collect();
         let mut out = Vec::new();
+        let mut errored = None;
         for (i, c) in checks.iter().enumerate() {
             // Pause, or a round past its limit, stops before this check starts. A check that
             // couldn't start is a failed result, so its reason reaches the builder and the feed.
             if let Err(e) = cx.stop().check() {
                 if e.code == craft_anything_evidence::ErrorCode::Cancelled {
-                    return Err(e);
+                    return (out, Some(e));
                 }
-                out.push(CheckResult::new(c.id(), round, false, format!("Not run: {}", e.message)));
+                out.push(CheckResult::could_not_run(c.id(), round, format!("Not run: {}", e.message)));
+                out.extend(checks[i + 1..].iter().map(|later| CheckResult::pending(later.id(), round, format!("Not run: {} was not run.", c.id()))));
                 break;
             }
             // Said before the check runs, so a stall names the check it is in. The builder's own
@@ -316,10 +335,22 @@ impl Worker {
             // the CLI and the progress panel show.
             let (step, doing) = if round == self_check::SELF_CHECK_ROUND { (Step::Build, "Checking its work") } else { (Step::Check, "Checking the build") };
             self.emit(RunEvent::Step { step, text: format!("{doing} ({} of {}): {}…", i + 1, checks.len(), c.id()) });
-            let r = c.run(&mut cx)?;
-            let failed = !r.passed;
+            let r = match c.run(&mut cx) {
+                Ok(r) => r,
+                Err(e) => {
+                    out.push(CheckResult::could_not_run(c.id(), round, format!("Not run: {}", e.message)));
+                    out.extend(checks[i + 1..].iter().map(|later| CheckResult::pending(later.id(), round, format!("Not run: {} was not run.", c.id()))));
+                    errored = Some(e);
+                    break;
+                }
+            };
+            // A check that doesn't apply (a project with no test suite) doesn't stop the rest.
+            let stops = !r.worked();
+            let said = format!("Not run: {} didn't pass, and the checks after it need it.", r.check);
             out.push(r);
-            if failed {
+            if stops {
+                // Recorded, so the counts cover all the expected work.
+                out.extend(checks[i + 1..].iter().map(|later| CheckResult::pending(later.id(), round, said.clone())));
                 break;
             }
         }
@@ -329,7 +360,7 @@ impl Worker {
             let said = format!("The stand-in backend refused {writes} nobody recorded during this check, so what they would have changed wasn't seen.");
             last.note = if last.note.is_empty() { said } else { format!("{} {said}", last.note) };
         }
-        Ok(out)
+        (out, errored)
     }
 }
 
@@ -349,9 +380,13 @@ pub trait Check: Send + Sync {
     fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError>;
 }
 
-/// A plugin check absent from the kind's own list retains the default refinement behavior.
+/// A plugin check absent from the kind's own list retains the default refinement behavior. A check
+/// that could not run is the checker's failure, one still pending waits on another, and one that
+/// doesn't apply has nothing to fix: another builder turn cannot help with any. A failure that ran
+/// is still refined on while others are pending (a round out of time).
 pub(super) fn can_refine(checks: &[Box<dyn Check>], result: &CheckResult) -> bool {
-    checks.iter().find(|check| check.id() == result.check).is_none_or(|check| check.can_refine(result))
+    !matches!(result.state, CheckState::CouldNotRun | CheckState::Pending | CheckState::NotApplicable)
+        && checks.iter().find(|check| check.id() == result.check).is_none_or(|check| check.can_refine(result))
 }
 
 /// A check that runs only in Deep mode on a program target, where the brief asked for what it

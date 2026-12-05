@@ -22,7 +22,7 @@ impl Check for MechanicsCheck {
     }
 
     fn can_refine(&self, result: &CheckResult) -> bool {
-        !result.passed
+        !result.passed()
     }
 
     fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
