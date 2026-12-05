@@ -2139,7 +2139,12 @@ mod picking_up_a_build {
                 std::fs::write(&file, (left - 1).to_string()).unwrap();
                 return Err(ToolError::new(ErrorCode::EngineMissing, "the WebSocket is closed"));
             }
-            Ok(CheckResult::new(self.id(), cx.round, true, "Fine."))
+            let mut result = CheckResult::new(self.id(), cx.round, true, "Fine.");
+            // A working build with something still unmet that no edit to the files can settle.
+            if cx.ws.root.join("unmet-check").is_file() {
+                result.unknowns.push("The likeness couldn't be confirmed.".into());
+            }
+            Ok(result)
         }
     }
 
@@ -3298,6 +3303,107 @@ mod picking_up_a_build {
                 if message.contains("changed no files in app/") && message.contains("app/ has no files yet"))),
             "the stop says app/ is empty: {feed:?}"
         );
+    }
+
+    /// A finished app (files in app/, a working build) whose last unmet check can't be settled by
+    /// editing: two unchanged builder turns end the run Ready, naming what is unmet, and Try again
+    /// on it ends Ready too, without another builder turn.
+    #[test]
+    fn two_unchanged_turns_on_finished_work_end_ready_not_in_an_error() {
+        let b = bench();
+        let ws = worked_on(&b);
+        std::fs::write(ws.app_dir().join("index.html"), "<h1>Bakery</h1>").unwrap();
+        std::fs::write(ws.root.join("unmet-check"), "1").unwrap();
+        let (ok, feed) = try_it(&b, &ws);
+        assert!(ok, "finished work isn't an error: {feed:?}");
+        assert_eq!(prompts_given(&b), 2, "it stops refining after two unchanged turns");
+        let saved = Workspace::open(&ws.root).unwrap();
+        assert_eq!(saved.manifest.status, Status::Ready);
+        assert!(
+            feed.iter().any(|i| matches!(i, feed::FeedItem::Step { step: Step::Done, text } if text.contains("nothing left to change"))),
+            "the summary says the builder found nothing to change: {feed:?}"
+        );
+        assert!(!feed.iter().any(|i| matches!(i, feed::FeedItem::Error { .. })), "{feed:?}");
+
+        // Try again starts with the count at its limit: still Ready, and no builder turn is paid for.
+        let (ok, feed) = try_it(&b, &ws);
+        assert!(ok, "{feed:?}");
+        assert_eq!(prompts_given(&b), 2, "a resumed run on finished work asks the builder for nothing");
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.status, Status::Ready);
+    }
+
+    /// The stand-in writes `new-<n>.txt` into app/ on its first `times` turns, so a request is
+    /// carried out for that many turns and then the builder has nothing left to change.
+    fn builder_changes_files_for(b: &Bench, ws: &Workspace, times: usize) {
+        let agent = b._dir.path().join("agent.sh");
+        let script = std::fs::read_to_string(&agent).unwrap();
+        let counter = b._dir.path().join("turns.txt");
+        let change = format!(
+            "n=$(cat '{c}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{c}'\nif [ $n -le {times} ]; then echo dark > '{app}/new-'$n'.txt'; fi\n",
+            c = counter.display(),
+            app = ws.app_dir().display()
+        );
+        std::fs::write(&agent, script.replacen("echo Done.", &(change + "echo Done."), 1)).unwrap();
+    }
+
+    /// Finished work whose last unmet check can't be settled by editing: ended Ready once, with
+    /// the unchanged-turn count at its limit.
+    fn finished_and_stalled(b: &Bench) -> Workspace {
+        let ws = worked_on(b);
+        std::fs::write(ws.app_dir().join("index.html"), "<h1>Bakery</h1>").unwrap();
+        std::fs::write(ws.root.join("unmet-check"), "1").unwrap();
+        let (ok, feed) = try_it(b, &ws);
+        assert!(ok, "{feed:?}");
+        assert_eq!(prompts_given(b), 2);
+        ws
+    }
+
+    /// #1478 review: the passing checks of the round before a follow-up say nothing about it. When
+    /// the builder changes no file for the request, the run stays the error and isn't called Ready.
+    #[test]
+    fn a_request_the_builder_changed_nothing_for_is_not_called_ready() {
+        let b = bench();
+        let ws = finished_and_stalled(&b);
+        // The conversation keeps the first run's Ready: only what the request's run said is looked at.
+        let earlier = feed::load(&Workspace::open(&ws.root).unwrap()).len();
+        let (ok, feed) = try_with(&b, &ws, RunOptions { message: Some("add dark mode".into()), ..RunOptions::default() });
+        assert!(!ok, "the request was never carried out: {feed:?}");
+        assert_eq!(prompts_given(&b), 4, "it asked for two builder turns for the request");
+        let said = feed.get(earlier..).unwrap_or_default();
+        assert!(said.iter().any(|i| matches!(i, feed::FeedItem::Error { .. })), "{said:?}");
+        assert!(!said.iter().any(|i| matches!(i, feed::FeedItem::Step { step: Step::Done, .. })), "no Ready for a request nothing was done for: {said:?}");
+        assert_ne!(Workspace::open(&ws.root).unwrap().manifest.status, Status::Ready);
+    }
+
+    /// The other side of it: the builder did carry the request out (it changed a file), then had
+    /// nothing more to change, so the run ends Ready.
+    #[test]
+    fn a_request_the_builder_carried_out_then_stalled_on_ends_ready() {
+        let b = bench();
+        let ws = finished_and_stalled(&b);
+        builder_changes_files_for(&b, &ws, 1);
+        let (ok, feed) = try_with(&b, &ws, RunOptions { message: Some("add dark mode".into()), ..RunOptions::default() });
+        assert!(ok, "the request changed files, then the builder had nothing left: {feed:?}");
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.status, Status::Ready);
+        assert!(ws.app_dir().join("new-1.txt").is_file());
+    }
+
+    /// #1478 review (CodeRabbit): a check still owed means the stored round doesn't cover the app
+    /// as it is, so a stall is not Ready even on a passing round.
+    #[test]
+    fn a_stall_with_a_check_still_owed_is_not_called_ready() {
+        let b = bench();
+        let ws = finished_and_stalled(&b);
+        let mut owed = Workspace::open(&ws.root).unwrap();
+        owed.manifest.awaiting_check = true;
+        owed.save().unwrap();
+        // A blank message isn't a request, and isn't Try again's check-only resume either: the run
+        // starts at the builder, where the count is already at its limit.
+        let (ok, feed) = try_with(&b, &ws, RunOptions { message: Some("  ".into()), ..RunOptions::default() });
+        assert!(!ok, "the owed check keeps the stall an error: {feed:?}");
+        assert_eq!(prompts_given(&b), 2, "no builder turn is paid for");
+        assert!(feed.iter().any(|i| matches!(i, feed::FeedItem::Error { .. })), "{feed:?}");
+        assert!(Workspace::open(&ws.root).unwrap().manifest.awaiting_check, "the check is still owed");
     }
 
     /// The empty-folder wording is only for an empty app/: a folder with files gets the plain stop.
