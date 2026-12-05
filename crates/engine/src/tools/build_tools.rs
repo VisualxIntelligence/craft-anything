@@ -121,8 +121,23 @@ pub struct ListParams {
     #[serde(default)]
     pub path: Option<String>,
     /// How many levels down (default 4, at most 8).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "depth_from_json")]
     pub depth: Option<usize>,
+}
+
+fn depth_from_json<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Value::deserialize(deserializer)? {
+        Value::Null => Ok(None),
+        Value::Number(n) => n
+            .as_u64()
+            .map(|n| Some(n as usize))
+            .ok_or_else(|| serde::de::Error::custom("depth must be a non-negative integer")),
+        Value::String(s) => s.parse().map(Some).map_err(serde::de::Error::custom),
+        _ => Err(serde::de::Error::custom("depth must be an integer or a numeric string")),
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -627,6 +642,14 @@ mod tests {
         let capped = call(&e, "build_files_search", json!({"text": "// line", "limit": 3})).unwrap();
         assert!(capped["matches"].as_array().unwrap().len() == 3 && capped["more"] == true, "{capped}");
         assert!(call(&e, "build_files_search", json!({"text": "x", "path": "app/missing"})).is_err());
+    }
+
+    #[test]
+    fn list_depth_accepts_an_integer_or_a_numeric_string() {
+        let p: ListParams = serde_json::from_value(json!({"depth": "4"})).unwrap();
+        assert_eq!(p.depth, Some(4));
+        let p: ListParams = serde_json::from_value(json!({"depth": 2})).unwrap();
+        assert_eq!(p.depth, Some(2));
     }
 
     #[test]
