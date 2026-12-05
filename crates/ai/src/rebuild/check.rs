@@ -45,14 +45,17 @@ pub(super) fn is_unavailable_tool_error(err: &ToolError) -> bool {
 }
 
 /// Map a failed check command launch: cancellation passes straight through, unavailable tools
-/// surface as check errors so the build is not blamed or sent into refinement turns (#2178), and
-/// other failures remain a failed check result.
+/// surface as check errors so the build is not blamed or sent into refinement turns (#2178), a
+/// timeout does too (it is a check that could not finish), and other failures remain a failed
+/// check result.
 fn step_error(what: &str, err: ToolError) -> Result<(bool, String), ToolError> {
     if err.code == ErrorCode::Cancelled {
         return Err(err);
     }
     let message = format!("Couldn't run the {what}: {}", err.message);
-    if is_unavailable_tool_error(&err) {
+    // A step that ran past its time limit says nothing about the build either: the check couldn't
+    // finish, so it is an error the round records as not run, never a failed build or test.
+    if is_unavailable_tool_error(&err) || err.code == ErrorCode::TimedOut {
         let mut out = ToolError::new(err.code, message);
         if let Some(fix) = err.remediation {
             out = out.with_remediation(fix);
@@ -135,7 +138,12 @@ fn own_build(app: &Path, tool: &stacks::Toolchain, stop: &CheckStop, env: &[(&st
 pub(super) enum OwnTestsOutcome {
     Passed,
     Failed,
-    Skipped,
+    /// There is positive evidence that no suite exists (a static site; the toolchain's own marker,
+    /// such as a package.json with no test script, says none is declared).
+    NotApplicable,
+    /// No tests ran and nothing proves none exist: the runner is unknown, or it ran (even with
+    /// exit 0) and said it found no tests. Unverified, never a pass.
+    NoneFound,
 }
 
 /// Run a person's own tests, distinguishing an intentional skip from a pass or failure.
@@ -145,24 +153,83 @@ pub(super) fn own_tests_check(
     stop: &CheckStop,
     env: &[(&str, &OsStr)],
 ) -> Result<(OwnTestsOutcome, String), ToolError> {
-    let Some(tool) = tool else { return Ok((OwnTestsOutcome::Skipped, "No tests ran: Craft Anything doesn't know how to test this kind of project.".into())) };
+    let Some(tool) = tool else {
+        // An unknown toolchain proves nothing about whether tests exist; only a static site does.
+        return Ok(if static_site(app) && !has_test_evidence(app) {
+            (OwnTestsOutcome::NotApplicable, "No tests ran: a static site with no test script or test files has no test suite.".into())
+        } else {
+            (
+                OwnTestsOutcome::NoneFound,
+                "No tests ran: Craft Anything doesn't know how to test this kind of project, so it can't tell whether it has any.".into(),
+            )
+        });
+    };
     let says_none = |text: &str| tool.no_tests.iter().find(|n| text.contains(n.as_str())).cloned();
     if let Some(name) = &tool.test_script {
         // shortcut: `workspaces=true` in .npmrc can give a root with no script tests; they aren't
         // run, and the note says so. Read .npmrc if that turns up.
         let script = craft_anything_engine::outputs::npm_script(app, name).unwrap_or_default();
         if script.is_empty() || tool.no_tests.iter().any(|n| n == script.trim()) {
-            return Ok((OwnTestsOutcome::Skipped, format!("No tests ran: package.json has no `{name}` script to run.")));
+            // No script is no suite only when there are no test files either: files with no runner
+            // configured are tests that nothing runs, which is unverified.
+            if has_test_evidence(app) {
+                return Ok((OwnTestsOutcome::NoneFound, format!("No tests ran: package.json has no `{name}` script to run, but the project has test files.")));
+            }
+            return Ok((OwnTestsOutcome::NotApplicable, format!("No tests ran: package.json has no `{name}` script to run.")));
         }
     }
     match run_tool(app, tool, &tool.test, 30, stop, env) {
-        Ok((true, _)) => Ok((OwnTestsOutcome::Passed, format!("`{}` passed.", tool.test.join(" ")))),
+        // A runner that exits 0 can still have run nothing: its own no-tests message says so.
+        Ok((true, out)) => match says_none(&out).filter(|_| tool.test_script.is_none()) {
+            Some(why) => Ok((OwnTestsOutcome::NoneFound, format!("No tests ran: {}.", why.trim_end_matches('.')))),
+            // The toolchain's own count of executed tests, over the whole run: zero is none ran.
+            // Cargo prints no count for a target with a harness of its own, so zero proves nothing there.
+            None if tool.tests_executed(&out) == Some(0) && tool.name == "Rust" && has_own_harness(app) => Ok((
+                OwnTestsOutcome::NoneFound,
+                format!(
+                    "Tests not confirmed: `{}` exited 0 and its summaries count none, but a target with `harness = false` runs tests that can't be counted.",
+                    tool.test.join(" ")
+                ),
+            )),
+            None if tool.tests_executed(&out) == Some(0) => {
+                Ok((OwnTestsOutcome::NoneFound, format!("No tests ran: `{}` exited 0 but executed no tests.", tool.test.join(" "))))
+            }
+            None => Ok((OwnTestsOutcome::Passed, format!("`{}` passed.", tool.test.join(" ")))),
+        },
         Ok((false, out)) => match says_none(&out).filter(|_| tool.test_script.is_none()) {
-            Some(why) => Ok((OwnTestsOutcome::Skipped, format!("No tests ran: {}.", why.trim_end_matches('.')))),
+            Some(why) => Ok((OwnTestsOutcome::NoneFound, format!("No tests ran: {}.", why.trim_end_matches('.')))),
             None => Ok((OwnTestsOutcome::Failed, format!("The project's tests failed:\n{}", last_lines(&out, 20)))),
         },
         Err(e) => step_error("tests", e).map(|(_, note)| (OwnTestsOutcome::Failed, note)),
     }
+}
+
+/// Whether a Cargo manifest in `app` declares a target with `harness = false`. The look is bounded
+/// and does not follow links; a manifest it does not reach leaves the plain zero-test note.
+fn has_own_harness(app: &Path) -> bool {
+    let off = |t: &toml::Value| t.get("harness").and_then(toml::Value::as_bool) == Some(false);
+    let mut stack = vec![(app.to_path_buf(), 0u8)];
+    let mut seen = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let manifest = craft_anything_platform::fs::read_file_capped(&dir.join("Cargo.toml"), 1 << 20).ok().and_then(|bytes| String::from_utf8(bytes).ok());
+        if let Some(table) = manifest.and_then(|text| text.parse::<toml::Table>().ok()) {
+            let lib = table.get("lib").is_some_and(off);
+            if lib || ["test", "bin"].iter().any(|k| table.get(*k).and_then(toml::Value::as_array).is_some_and(|a| a.iter().any(off))) {
+                return true;
+            }
+        }
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            seen += 1;
+            if seen > TEST_SCAN_ENTRIES {
+                return false;
+            }
+            let name = entry.file_name();
+            if depth < TEST_SCAN_DEPTH && entry.file_type().is_ok_and(|t| t.is_dir()) && !matches!(name.to_str(), Some("target" | ".git" | "node_modules")) {
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    false
 }
 
 /// The last `n` lines with something on them: where a test run sums up what failed.
@@ -272,6 +339,74 @@ pub(super) fn build_check(
     }
 }
 
+/// How deep and how wide `has_test_evidence` looks before it gives up and assumes tests may exist.
+const TEST_SCAN_DEPTH: u8 = 8;
+const TEST_SCAN_ENTRIES: usize = 50_000;
+
+/// Signs that a project has tests, whatever its kind: a package.json `test` script that isn't a
+/// placeholder, a folder named `test`, `tests`, `__tests__` or `spec`, or a file named like a test
+/// (`*.test.*`, `*.spec.*`, `test_*`, `*_test.*`). Skips dependencies. Returns `false` only when
+/// the scan looked everywhere and found none: a folder it could not read, or a tree deeper or
+/// larger than its limits, leaves that unsettled and counts as evidence, never as proof of none.
+fn has_test_evidence(app: &Path) -> bool {
+    let placeholder = stacks::toolchain_in(app).map(|t| t.no_tests.clone()).unwrap_or_default();
+    if craft_anything_engine::outputs::npm_script(app, "test").is_some_and(|s| !s.trim().is_empty() && !placeholder.iter().any(|p| p == s.trim())) {
+        return true;
+    }
+    scan_for_test_files(app, TEST_SCAN_DEPTH, TEST_SCAN_ENTRIES)
+}
+
+/// The file scan behind `has_test_evidence`, with its limits as arguments. A link to a folder is
+/// followed (each real folder once, so a link back up the tree ends the walk instead of looping);
+/// a link that cannot be followed is unsettled like any other thing that cannot be read.
+fn scan_for_test_files(app: &Path, max_depth: u8, max_entries: usize) -> bool {
+    let Ok(root) = std::fs::canonicalize(app) else { return true };
+    let mut visited = std::collections::BTreeSet::from([root]);
+    let mut stack = vec![(app.to_path_buf(), 0u8)];
+    let mut seen = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { return true };
+        for entry in entries {
+            seen += 1;
+            if seen > max_entries {
+                return true;
+            }
+            let Ok(entry) = entry else { return true };
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            let Ok(file_type) = entry.file_type() else { return true };
+            let is_dir = if file_type.is_symlink() {
+                match std::fs::metadata(entry.path()) {
+                    Ok(target) => target.is_dir(),
+                    Err(_) => return true,
+                }
+            } else {
+                file_type.is_dir()
+            };
+            if is_dir {
+                if matches!(name.as_str(), "test" | "tests" | "__tests__" | "spec") {
+                    return true;
+                }
+                if !matches!(name.as_str(), "node_modules" | ".git" | "target" | "dist" | "build" | ".venv" | "venv") {
+                    if depth >= max_depth {
+                        return true;
+                    }
+                    let Ok(real) = std::fs::canonicalize(entry.path()) else { return true };
+                    if visited.insert(real) {
+                        stack.push((entry.path(), depth + 1));
+                    }
+                }
+            } else if name.contains(".test.")
+                || name.contains(".spec.")
+                || name.starts_with("test_")
+                || name.split('.').next().is_some_and(|stem| stem.ends_with("_test"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The engine whose own build runs: the stack's, unless app/ holds another kind of project
 /// rather than the engine's. What was built decides, since the person may have asked for
 /// something other than the engine picked at the start.
@@ -343,6 +478,73 @@ pub(super) fn error_lines(out: &str) -> String {
 mod tests {
     use super::*;
 
+    fn touch(root: &Path, rel: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+    }
+
+    #[test]
+    fn a_fully_scanned_project_without_tests_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(dir.path(), "src/a/b/c/d/e/main.js");
+        assert!(!has_test_evidence(dir.path()), "a tree deeper than the old three levels is still scanned whole");
+    }
+
+    #[test]
+    fn a_scan_cut_short_is_not_proof_of_no_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(dir.path(), "a/b/c/main.js");
+        assert!(!scan_for_test_files(dir.path(), 3, 100), "within its limits the scan settles that there are none");
+        assert!(scan_for_test_files(dir.path(), 1, 100), "folders left unopened leave it unsettled");
+        touch(dir.path(), "x.js");
+        touch(dir.path(), "y.js");
+        assert!(scan_for_test_files(dir.path(), 8, 2), "more entries than the budget leaves it unsettled");
+    }
+
+    /// Tests behind a link to a folder are tests; a link back up the tree is not a loop; a link that
+    /// leads nowhere is unsettled.
+    #[cfg(unix)]
+    #[test]
+    fn links_to_folders_are_followed_once_and_dangling_ones_are_unsettled() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        touch(outside.path(), "page.test.js");
+        let app = tempfile::tempdir().unwrap();
+        touch(app.path(), "src/main.js");
+        symlink(outside.path(), app.path().join("src/shared")).unwrap();
+        assert!(has_test_evidence(app.path()), "tests under a linked folder are evidence");
+        let looped = tempfile::tempdir().unwrap();
+        touch(looped.path(), "src/main.js");
+        symlink(looped.path(), looped.path().join("src/back")).unwrap();
+        assert!(!has_test_evidence(looped.path()), "a link back up the tree is scanned once, and the rest is settled");
+        let dangling = tempfile::tempdir().unwrap();
+        symlink("nowhere", dangling.path().join("link")).unwrap();
+        assert!(has_test_evidence(dangling.path()), "a link that cannot be followed is unsettled");
+    }
+
+    /// A folder that exists but may not be read is unsettled too, not empty.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_without_read_permission_does_not_rule_out_tests() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        touch(dir.path(), "src/locked/inner.js");
+        let locked = dir.path().join("src/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // As root the permission isn't enforced and the case can't be made.
+        let enforced = std::fs::read_dir(&locked).is_err();
+        let found = has_test_evidence(dir.path());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!enforced || found, "an unreadable folder is not proof of no tests");
+    }
+
+    #[test]
+    fn unreadable_project_does_not_rule_out_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(has_test_evidence(&dir.path().join("missing")));
+    }
+
     /// A stand-in toolchain whose build and tests are this shell line.
     #[cfg(unix)]
     fn stand_in(line: &str, no_tests: &[&str]) -> stacks::Toolchain {
@@ -379,7 +581,7 @@ func TestAnswer(t *testing.T) {
         let build = || own_build_check(app, "the project folder", stacks::BUILDERS_CHOICE, None, None, &stop, &env).unwrap();
         let test = || own_tests_check(app, Some(tool), &stop, &env).unwrap();
         assert_eq!(build(), (true, "`go build ./...` passed.".into()));
-        assert_eq!(test(), (OwnTestsOutcome::Passed, "`go test ./...` passed.".into()));
+        assert_eq!(test(), (OwnTestsOutcome::Passed, "`go test -v ./...` passed.".into()));
         assert!(cache.join("README").is_file(), "Go's build cache is the test's own");
 
         std::fs::write(&tests, passing_test.replace("!= 42", "!= 43")).unwrap();
@@ -401,13 +603,92 @@ func TestAnswer(t *testing.T) {
         let (outcome, note) = tests(&stand_in("echo 'adds: 4 is not 5'; echo; echo '1 failed'; exit 1", &[])).unwrap();
         assert!(outcome == OwnTestsOutcome::Failed && note.ends_with("adds: 4 is not 5\n1 failed"), "the summary, not only lines saying error: {note}");
         let (outcome, note) = tests(&stand_in("echo no tests here; exit 5", &["no tests here"])).unwrap();
-        assert!(outcome == OwnTestsOutcome::Skipped && note.starts_with("No tests ran"), "{note}");
+        assert!(outcome == OwnTestsOutcome::NoneFound && note.starts_with("No tests ran"), "a runner that found none is expected to have found some: {note}");
         let missing = stacks::Toolchain { test: vec!["no-such-program-here".into()], ..Default::default() };
         let err = tests(&missing).unwrap_err();
         assert_eq!(err.code, ErrorCode::EngineMissing, "{err:?}");
         assert!(err.message.starts_with("Couldn't run the tests"), "{err:?}");
+        // A runner that exits 0 without running a test didn't pass.
+        let (outcome, note) = tests(&stand_in("echo 'no tests here'; exit 0", &["no tests here"])).unwrap();
+        assert!(outcome == OwnTestsOutcome::NoneFound && note.starts_with("No tests ran"), "exit 0 with no tests is not a pass: {note}");
+        assert_eq!(tests(&stand_in("echo 'adds: ok'; exit 0", &["no tests here"])).unwrap().0, OwnTestsOutcome::Passed, "other output still passes");
+        // The toolchain's own count of executed tests, summed over the whole run (cargo, go).
+        let cargo = || craft_anything_engine::toolchains::catalogue().iter().find(|t| t.name == "Rust").expect("the table has Rust").clone();
+        let go = || craft_anything_engine::toolchains::catalogue().iter().find(|t| t.name == "Go").expect("the table has Go").clone();
+        let ran_with = |tool: &stacks::Toolchain, out: &str, code: &str| {
+            let test = ["sh", "-c", "printf '%s\\n' \"$1\"; exit $2", "sh", out, code].map(String::from).to_vec();
+            tests(&stacks::Toolchain { test, build: Vec::new(), ..tool.clone() }).unwrap().0
+        };
+        let ran = |tool: &stacks::Toolchain, out: &str| ran_with(tool, out, "0");
+        let empty = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s";
+        let some = "running 3 tests\n\ntest result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s";
+        assert_eq!(ran(&cargo(), &format!("{empty}\n{empty}")), OwnTestsOutcome::NoneFound, "every binary at 0 ran nothing, though cargo exited 0");
+        assert_eq!(
+            ran(&cargo(), "test result: ok. 0 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out"),
+            OwnTestsOutcome::NoneFound,
+            "ignored didn't run"
+        );
+        assert_eq!(ran(&cargo(), &format!("{empty}\n{some}\n{empty}")), OwnTestsOutcome::Passed, "judged on the total, not per binary");
+        assert_eq!(ran_with(&cargo(), "test result: FAILED. 0 passed; 1 failed; 0 ignored", "101"), OwnTestsOutcome::Failed, "a failing test fails");
+        // `go test -v` prints one "--- PASS/FAIL/SKIP" line per test; a package with no test files, or
+        // whose tests all skip, executed none though `go test` exits 0 (and prints "ok" for the skip).
+        let pass = "=== RUN   TestA\n--- PASS: TestA (0.00s)\nPASS\nok  \tx/b\t0.31s";
+        let skip = "=== RUN   TestS\n    a_test.go:5: not today\n--- SKIP: TestS (0.00s)\nPASS\nok  \tx/a\t0.01s";
+        assert_eq!(ran(&go(), "?   \tx/a\t[no test files]"), OwnTestsOutcome::NoneFound, "no test files ran nothing, though go exited 0");
+        assert_eq!(ran(&go(), skip), OwnTestsOutcome::NoneFound, "a package whose only test skips ran nothing");
+        assert_eq!(ran(&go(), &format!("{skip}\n{pass}")), OwnTestsOutcome::Passed, "one executed test is enough");
+        assert_eq!(ran(&go(), "ok  \tx/a\t0.01s [no tests to run]"), OwnTestsOutcome::NoneFound, "a filter that matched nothing ran nothing");
+        assert_eq!(ran_with(&go(), "--- FAIL: TestA (0.00s)\nFAIL\tx/b\t0.31s", "1"), OwnTestsOutcome::Failed, "a failing test fails");
+        // pytest prints "PASSED <id>" lines (`-rpxX`); a suite whose tests all skip exits 0 with only "1 skipped".
+        let py = || craft_anything_engine::toolchains::catalogue().iter().find(|t| t.name == "Python").expect("the table has Python").clone();
+        assert_eq!(ran(&py(), "s\n1 skipped in 0.00s"), OwnTestsOutcome::NoneFound, "a suite that only skips ran nothing");
+        let mixed = "s.\n=== short test summary info ===\nPASSED test_a.py::test_b\n1 passed, 1 skipped in 0.02s";
+        assert_eq!(ran(&py(), mixed), OwnTestsOutcome::Passed, "one executed test is enough");
+        assert_eq!(ran(&py(), "XFAIL test_a.py::test_x - why\n1 xfailed in 0.01s"), OwnTestsOutcome::Passed, "an expected failure ran");
+        // `xfail(run=False)` is reported as XFAIL "[NOTRUN]" and ran nothing; an expected failure that ran is counted.
+        let not_run = "XFAIL test_a.py::test_x - [NOTRUN] later\nXFAIL test_a.py::test_y - [NOTRUN] \n2 xfailed in 0.01s";
+        assert_eq!(ran(&py(), not_run), OwnTestsOutcome::NoneFound, "tests that were never run are not run tests");
+        assert_eq!(ran(&py(), &format!("{not_run}\nXFAIL test_a.py::test_z\n3 xfailed in 0.01s")), OwnTestsOutcome::Passed, "one that ran is enough");
+        // A test id that holds " - " puts the marker later in the line (pytest 9.0.3, `ids=["a - b"]`).
+        let split_id = "XFAIL test_a.py::test_x[a - b] - [NOTRUN] later\n1 xfailed in 0.01s";
+        assert_eq!(ran(&py(), split_id), OwnTestsOutcome::NoneFound, "a test that never ran, whatever its id holds");
+        // A Cargo target with its own harness prints no count: say it is unconfirmed, not that none ran.
+        let own_note = || {
+            let test = ["sh", "-c", "printf '%s\\n' \"$1\"", "sh", empty].map(String::from).to_vec();
+            tests(&stacks::Toolchain { test, build: Vec::new(), ..cargo() }).unwrap()
+        };
+        assert!(own_note().1.starts_with("No tests ran"), "libtest only: none ran");
+        std::fs::write(d.path().join("Cargo.toml"), "[[test]]\nname = \"smoke\"\nharness = false\n").unwrap();
+        let (outcome, note) = own_note();
+        assert!(outcome == OwnTestsOutcome::NoneFound && note.starts_with("Tests not confirmed"), "{note}");
+        assert_eq!(ran_with(&py(), "FAILED test_a.py::test_x\n1 failed in 0.01s", "1"), OwnTestsOutcome::Failed, "a failing test fails");
+        // A package.json with no test script has no suite, unless test files sit unrun beside it.
+        let node = tempfile::tempdir().unwrap();
+        std::fs::write(node.path().join("package.json"), r#"{"name":"x","scripts":{}}"#).unwrap();
+        let node_tool = stacks::toolchain_in(node.path()).expect("the table has Node.js");
+        assert_eq!(own_tests_check(node.path(), Some(node_tool), &stop, &[]).unwrap().0, OwnTestsOutcome::NotApplicable, "no script, no test files");
+        std::fs::write(node.path().join("page.test.js"), "").unwrap();
+        let (outcome, note) = own_tests_check(node.path(), Some(node_tool), &stop, &[]).unwrap();
+        assert!(outcome == OwnTestsOutcome::NoneFound && note.contains("test files"), "test files with no runner are unverified: {note}");
+        // A test run cut off at its time limit didn't fail the project's tests: the check errors,
+        // and the round records it as not run.
+        let slow = stand_in("sleep 5", &[]);
+        let limited = CheckStop::limited(Instant::now() + Duration::from_millis(300));
+        let err = own_tests_check(d.path(), Some(&slow), &limited, &[]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::TimedOut, "{err:?}");
+        // An unknown toolchain doesn't prove there is no suite; only a static site does.
         let (outcome, note) = own_tests_check(d.path(), None, &stop, &[]).unwrap();
-        assert!(outcome == OwnTestsOutcome::Skipped && note.starts_with("No tests ran"), "{note}");
+        assert!(outcome == OwnTestsOutcome::NoneFound && note.starts_with("No tests ran"), "no evidence: {note}");
+        std::fs::write(d.path().join("index.html"), "<p>hi</p>").unwrap();
+        let (outcome, note) = own_tests_check(d.path(), None, &stop, &[]).unwrap();
+        assert!(outcome == OwnTestsOutcome::NotApplicable && note.contains("static site"), "{note}");
+        // ... and not one that has test files or a test script.
+        for file in ["page.test.js", "test_page.py", "page_test.go"] {
+            let site = tempfile::tempdir().unwrap();
+            std::fs::write(site.path().join("index.html"), "<p>hi</p>").unwrap();
+            std::fs::write(site.path().join(file), "").unwrap();
+            assert_eq!(own_tests_check(site.path(), None, &stop, &[]).unwrap().0, OwnTestsOutcome::NoneFound, "{file} is a sign of tests");
+        }
     }
 
     #[cfg(unix)]
@@ -437,8 +718,8 @@ func TestAnswer(t *testing.T) {
             own_tests_check(d.path(), Some(&stacks::Toolchain { test, ..tool.clone() }), &stop, &[]).unwrap().0
         };
         let (make, node) = (named_by("Makefile"), named_by("package.json"));
-        assert_eq!(printing(make, "make: *** No rule to make target `test'.  Stop."), OwnTestsOutcome::Skipped);
-        assert_eq!(printing(make, "make: *** No rule to make target 'test'.  Stop."), OwnTestsOutcome::Skipped);
+        assert_eq!(printing(make, "make: *** No rule to make target `test'.  Stop."), OwnTestsOutcome::NoneFound);
+        assert_eq!(printing(make, "make: *** No rule to make target 'test'.  Stop."), OwnTestsOutcome::NoneFound);
         assert_eq!(
             printing(make, "make: *** No rule to make target `fixture.txt', needed by `test'.  Stop."),
             OwnTestsOutcome::Failed,
@@ -461,7 +742,7 @@ func TestAnswer(t *testing.T) {
         for json in [r#"{"name":"x"}"#, r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#] {
             std::fs::write(d.path().join("package.json"), json).unwrap();
             let (outcome, note) = own_tests_check(d.path(), Some(&node), &stop, &[]).unwrap();
-            assert!(outcome == OwnTestsOutcome::Skipped && note.starts_with("No tests ran"), "nothing is started: {note}");
+            assert!(outcome == OwnTestsOutcome::NotApplicable && note.starts_with("No tests ran"), "nothing is started: {note}");
         }
         let real = r#"{"scripts":{"test":"jest && echo 'no test specified for integration'"}}"#;
         std::fs::write(d.path().join("package.json"), real).unwrap();
@@ -724,8 +1005,9 @@ func TestAnswer(t *testing.T) {
         assert_eq!(step_error("tests", denied).unwrap_err().code, ErrorCode::NoPermission);
 
         let timed_out = ToolError::new(ErrorCode::TimedOut, "command timed out");
-        let (passed, note) = step_error("build", timed_out).unwrap();
-        assert!(!passed && note.contains("command timed out"), "{note}");
+        let err = step_error("build", timed_out).unwrap_err();
+        assert_eq!(err.code, ErrorCode::TimedOut, "a timeout is a check that could not finish, not a failed build");
+        assert!(err.message.starts_with("Couldn't run the build:") && err.message.contains("command timed out"), "{err:?}");
 
         let generic = ToolError::new(ErrorCode::ProgramFailed, "spawn failed");
         let (passed, note) = step_error("build", generic).unwrap();

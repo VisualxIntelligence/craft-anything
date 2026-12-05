@@ -23,7 +23,7 @@ use craft_anything_engine::inbox::{Answer, Inbox, InboxDir, Request};
 use craft_anything_engine::project::{Project, Purpose};
 use craft_anything_engine::questions::AskedQuestion;
 use craft_anything_engine::workspace::progress::{AppFingerprintCache, BuildProgress};
-use craft_anything_engine::workspace::{CheckResult, ProjectUsage, Status, TargetRef, Workspace};
+use craft_anything_engine::workspace::{CheckResult, CheckState, ProjectUsage, Status, TargetRef, Workspace};
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Engine, ToolOutput};
 use craft_anything_engines::game;
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -1206,15 +1206,37 @@ impl Worker {
             round += 1;
             let checking = if ws.manifest.target == TargetRef::None { "Checking the build…" } else { "Checking the build against the original…" };
             self.step(ws, Step::Check, Status::Checking, checking)?;
-            let checks = self.checks_with_a_retry(ws, kind, round)?;
+            let checks = match self.checks_with_a_retry(ws, kind, round) {
+                Ok(checks) => checks,
+                Err(e) => {
+                    // The round couldn't be finished: what it did and didn't run is still recorded.
+                    let unfinished = std::mem::take(&mut self.kept_checks.lock().unwrap_or_else(PoisonError::into_inner).unfinished);
+                    if e.code != ErrorCode::Cancelled && !unfinished.is_empty() {
+                        ws.manifest.checks.extend(unfinished.iter().cloned());
+                        ws.save()?;
+                        for c in &unfinished {
+                            self.emit(RunEvent::Checked(c.clone()));
+                        }
+                    }
+                    return Err(e);
+                }
+            };
             // A pause the last check didn't notice, or took for a failure: the round doesn't count,
             // and the build still awaits its check (#2430).
             self.stop.check()?;
             ws.manifest.checks.extend(checks.iter().cloned());
             ws.manifest.awaiting_check = false;
-            // A round in which every check works (built and served) ends the streak; any other
-            // round adds to it, across runs, until the limit stops the build.
-            ws.manifest.not_working_checks = if checks.iter().all(|c| c.passed) { 0 } else { ws.manifest.not_working_checks.saturating_add(1) };
+            // A round in which every check works (built and served) ends the streak; a round with a
+            // failed check adds to it, across runs, until the limit stops the build. A check that
+            // could not run (or is still pending) says nothing about the build, so such a round
+            // leaves the count alone: Try again must stay possible while the checker is repaired.
+            ws.manifest.not_working_checks = if checks.iter().all(|c| c.worked()) {
+                0
+            } else if checks.iter().any(|c| c.state == CheckState::Failed) {
+                ws.manifest.not_working_checks.saturating_add(1)
+            } else {
+                ws.manifest.not_working_checks
+            };
             ws.save()?;
             // Kept for the next prompt when every check worked; saved after craft.json has the round.
             progress.checked = self.kept_checks.lock().unwrap_or_else(PoisonError::into_inner).saved_for(round);
@@ -1262,18 +1284,35 @@ impl Worker {
         if let Some(url) = self.preview.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(StaticServer::url) {
             self.emit(RunEvent::Preview(url));
         }
-        let last = ws.manifest.checks.last().cloned();
+        // This round's checks, all of them: the last one alone (say a mechanics sheet) isn't the
+        // verdict, and an older round's results never stand in for a round that recorded none.
+        let last_round: Vec<CheckResult> = ws.manifest.checks.iter().filter(|c| c.round == round).cloned().collect();
+        // Checks still pending come after the one that stopped the round; it is the one to look at.
+        let last = last_round.iter().rfind(|c| c.state != CheckState::Pending).cloned();
         // A site that builds but isn't close enough is still usable; no working build is not.
-        let usable = last.as_ref().is_some_and(|c| c.passed);
+        // A check that couldn't run isn't a build that doesn't work: the verdict below says it wasn't confirmed.
+        let usable = last_round.is_empty() || last.as_ref().is_some_and(|c| c.state != CheckState::Failed);
         if !usable {
             let why = last.map(|c| c.note).unwrap_or_default();
             return Err(ToolError::new(ErrorCode::ProgramFailed, format!("The build isn't working yet. {why}").trim().to_string())
                 .with_remediation("Ask for a fix in the box below, or press Try again."));
         }
-        let last = ws.manifest.checks.last().cloned();
-        // The last round's checks, all of them: the last one alone (say a mechanics sheet) isn't the verdict.
-        let last_round: Vec<CheckResult> = last.map(|l| ws.manifest.checks.iter().filter(|c| c.round == l.round).cloned().collect()).unwrap_or_default();
-        let mut summary = if last_round.is_empty() { "Ready.".to_string() } else { format!("Ready: {}.", self_check::summary(&last_round, opts.good_enough)) };
+        // The four counts are always said, zeros included. Ready means every expected check ran
+        // and passed: a round where one couldn't run (or none was expected) stays with the person.
+        let counts = self_check::counts_line(&last_round);
+        if self_check::verdict(&last_round) == self_check::Verdict::Undetermined {
+            // Nothing a builder turn could change: the build is still waiting for its check, so
+            // Try again only checks (the builder isn't asked again).
+            let kind_checks = kind.checks(ws);
+            if !last_round.iter().any(|c| !c.good(opts.good_enough) && kinds::can_refine(&kind_checks, c)) {
+                ws.manifest.awaiting_check = true;
+                ws.save()?;
+            }
+            let what = if last_round.is_empty() { "no check ran".to_string() } else { self_check::summary(&last_round, opts.good_enough) };
+            return Err(ToolError::new(ErrorCode::ProgramFailed, format!("Not confirmed: not every check ran and passed ({what}; {counts})."))
+                .with_remediation("Say what to do about the checks that didn't run, or press Try again."));
+        }
+        let mut summary = format!("Ready: {}; {counts}.", self_check::summary(&last_round, opts.good_enough));
         // What the builder couldn't find out is said, not hidden.
         match self_check::open_questions(ws).len() {
             0 => {}
@@ -1367,19 +1406,28 @@ impl Worker {
     }
 
     fn checks_with_a_retry_now(&self, ws: &Workspace, kind: &dyn kinds::TargetKind, round: u32) -> Result<Vec<CheckResult>, ToolError> {
-        let e = match self.run_checks(ws, kind, round) {
-            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-            Err(e) if check::is_unavailable_tool_error(&e) => return Err(unchecked_build_error(e)),
-            Err(e) => e,
-            done => return done,
-        };
+        let (out, e) = self.run_checks_partial(ws, kind, round, None);
+        let Some(e) = e else { return Ok(out) };
+        if e.code == ErrorCode::Cancelled {
+            return Err(e);
+        }
+        // A missing tool, or a step that ran out of time, would only fail again: no second go.
+        if check::is_unavailable_tool_error(&e) || e.code == ErrorCode::TimedOut {
+            return Err(self.unfinished_round(out, e));
+        }
         self.emit(RunEvent::Agent(AgentEvent::Status { text: format!("The check couldn't finish ({}). Trying it once more…", e.message) }));
-        self.run_checks(ws, kind, round).map_err(|e| {
-            if e.code == ErrorCode::Cancelled {
-                return e;
-            }
-            unchecked_build_error(e)
-        })
+        match self.run_checks_partial(ws, kind, round, None) {
+            (out, None) => Ok(out),
+            (_, Some(e)) if e.code == ErrorCode::Cancelled => Err(e),
+            (out, Some(e)) => Err(self.unfinished_round(out, e)),
+        }
+    }
+
+    /// Keeps the results of a round that couldn't be finished (the check that errored as not run,
+    /// the rest pending) for the run to record, and gives the error the run stops with.
+    fn unfinished_round(&self, results: Vec<CheckResult>, e: ToolError) -> ToolError {
+        self.kept_checks.lock().unwrap_or_else(PoisonError::into_inner).unfinished = results;
+        unchecked_build_error(e)
     }
 
     /// A copy of the builder's session in the project, so the conversation travels with the

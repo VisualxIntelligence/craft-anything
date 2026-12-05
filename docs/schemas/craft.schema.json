@@ -214,7 +214,7 @@
       ]
     },
     "CheckResult": {
-      "description": "One check of the build: whether it works and, when it could be compared with the original,\nhow alike it is. Decisions read `passed` and `similarity`, never `note` (which is for people).",
+      "description": "One check of the build: whether it works and, when it could be compared with the original,\nhow alike it is. Decisions read `state` and `similarity`, never `note` (which is for people).",
       "type": "object",
       "properties": {
         "artifacts": {
@@ -284,6 +284,17 @@
           "type": "boolean",
           "default": false
         },
+        "state": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "unknowns": {
           "type": "array",
           "default": [],
@@ -296,6 +307,36 @@
         "round",
         "note",
         "at_ms"
+      ]
+    },
+    "CheckState": {
+      "description": "What a check came to. Only `Passed` and `Failed` say something about the build: a check that\ncould not run (its program is missing, a plugin broke, nothing was inspected) is the checker's\nfailure, not the build's, and must never read as either.",
+      "oneOf": [
+        {
+          "description": "It ran, and the build did what it checks.",
+          "type": "string",
+          "const": "passed"
+        },
+        {
+          "description": "It ran, and the build did not.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "It was expected and could not run, or ran without inspecting what it judges (even if its\ncommand exited 0): the runner is missing, a plugin broke, it timed out, a test run found\nno tests where tests are expected.",
+          "type": "string",
+          "const": "could_not_run"
+        },
+        {
+          "description": "It doesn't apply to this project (no test suite is declared for it, say). Not expected, so\nit never blocks readiness; never a pass either.",
+          "type": "string",
+          "const": "not_applicable"
+        },
+        {
+          "description": "It is expected, and has not run yet (an earlier check failed or the round ran out of time).",
+          "type": "string",
+          "const": "pending"
+        }
       ]
     },
     "Claim": {

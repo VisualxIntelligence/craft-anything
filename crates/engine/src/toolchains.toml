@@ -8,6 +8,11 @@ found_by = ["Cargo.toml"]
 sources = ["src/*.rs"]
 build = ["cargo", "build", "--quiet"]
 test = ["cargo", "test", "--quiet"]
+# Every binary prints "test result: ok. N passed; M failed; K ignored"; ignored didn't run.
+count_lines = ["test result:"]
+count_words = ["passed", "failed"]
+fail_lines = ["test result: FAILED"]
+broken_text = ["error: could not compile", "error[E", "error: linking with"]
 
 [[toolchain]]
 name = "Node.js"
@@ -26,7 +31,13 @@ sources = ["*.py"]
 standalone_entrypoints = true
 python_console_script = true
 build = ["python3", "-m", "compileall", "-q", "-f", "-x", '[\\/](\.?venv|node_modules|\.git)[\\/]', "."]
-test = ["python3", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+test = ["python3", "-m", "pytest", "-q", "-rpxX", "-p", "no:cacheprovider"]
+# `-rpxX` prints one "PASSED/XFAIL/XPASS <id>" line per test that ran; skipped tests, and a suite that only skips (exit 0), ran none.
+count_lines = ["PASSED ", "XFAIL ", "XPASS "]
+# `xfail(run=False)` is reported as "XFAIL <id> - [NOTRUN] <reason>" and never ran its test. A test
+# id or a written reason can hold " - " too, so any line with the marker is left out: it can't be
+# told apart, and a run with nothing else counted stays unverified.
+count_skip = [" - [NOTRUN]"]
 no_tests = ["no tests ran", "No module named pytest"]
 local_programs = [".venv/bin/python", "venv/bin/python", ".venv/Scripts/python.exe", "venv/Scripts/python.exe"]
 windows_program = "python"
@@ -42,7 +53,9 @@ name = "Go"
 found_by = ["go.mod"]
 sources = ["*.go"]
 build = ["go", "build", "./..."]
-test = ["go", "test", "./..."]
+test = ["go", "test", "-v", "./..."]
+# `-v` prints one "--- PASS/FAIL/SKIP" line per test; skipped tests, and packages without tests, ran none.
+count_lines = ["--- PASS", "--- FAIL"]
 launch = [
     { file = "main.go", command = ["go", "run", "."] },
     { file = "cmd/*/main.go", command = ["go", "run", "{package}"] },

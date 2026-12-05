@@ -13,6 +13,8 @@ use craft_anything_engine::workspace::progress::CheckedBuild;
 pub(super) struct KeptChecks {
     files: AppFingerprintCache,
     kept: Option<(String, Vec<CheckResult>)>,
+    /// The round the last checks gave up on (an error the retry didn't clear): its results so far, for the run to record.
+    pub(super) unfinished: Vec<CheckResult>,
 }
 
 impl KeptChecks {
@@ -23,7 +25,7 @@ impl KeptChecks {
             let round: Vec<CheckResult> = ws.manifest.checks.iter().filter(|r| r.round == c.round).cloned().collect();
             (last == c.round && all_worked(&round)).then(|| (c.key.clone(), round))
         });
-        KeptChecks { files: AppFingerprintCache::default(), kept }
+        KeptChecks { files: AppFingerprintCache::default(), kept, unfinished: Vec::new() }
     }
 
     /// What to save for `round`: the kept key when the kept results are this round's.
@@ -33,7 +35,7 @@ impl KeptChecks {
 }
 
 fn all_worked(round: &[CheckResult]) -> bool {
-    !round.is_empty() && round.iter().all(|c| c.passed)
+    !round.is_empty() && round.iter().all(|c| c.worked())
 }
 
 impl Worker {
