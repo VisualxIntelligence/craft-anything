@@ -940,6 +940,33 @@ mod tests {
         }
     }
 
+    /// Thai "ำ" is one character drawn as two glyphs (nikhahit and sara aa). The caret is placed by
+    /// counting one glyph per character, so each "ำ" put it one character further back: typing
+    /// "น้ำปั้น" left it before the last "น", and the next letter went in after it.
+    #[test]
+    fn with_craft_fonts_the_caret_follows_thai_sara_am() {
+        if CRAFT_FONTS.is_empty() {
+            return;
+        }
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        for text in ["น้ำ", "ที่น้ำปั้น", "ทำงาน กำลัง น้ำตาล"] {
+            let galley = ctx.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), FontId::proportional(14.0), Color32::WHITE));
+            let chars = text.chars().count();
+            assert_eq!(galley.rows[0].row.glyphs.len(), chars, "{text}: one glyph per character");
+            let caret = |i: usize| galley.pos_from_cursor(egui::text::CCursor::new(i)).min.x;
+            // Before each consonant, and at the end: places a letter is typed at. A caret between a
+            // consonant and its marks sits where the shaper put the mark.
+            let consonant = |c: char| ('\u{0E01}'..='\u{0E2E}').contains(&c);
+            let stops: Vec<usize> = text.chars().enumerate().filter(|(_, c)| consonant(*c)).map(|(i, _)| i).chain([chars]).collect();
+            for pair in stops.windows(2) {
+                assert!(caret(pair[0]) < caret(pair[1]), "{text}: the caret before letter {} is not left of the one at {}", pair[0], pair[1]);
+            }
+            assert!((caret(chars) - galley.rect.width()).abs() < 1.0, "{text}: the caret at the end is after the last letter");
+        }
+    }
+
     /// #1808: a heading's family takes a script's own bold face before its regular one, so
     /// Japanese or Chinese headings aren't lighter than the Latin beside them.
     #[test]

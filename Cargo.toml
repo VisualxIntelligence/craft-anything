@@ -137,3 +137,6 @@ winit = { path = "vendor/winit" }
 # egui-wgpu that filters textures by hand on WARP, which samples them about ten times slower than it loads them.
 # See vendor/egui-wgpu/CRAFT_ANYTHING.md.
 egui-wgpu = { path = "vendor/egui-wgpu" }
+# epaint that keeps one glyph per character when a cluster shapes into more glyphs (Thai "ำ"; upstream
+# egui #8990). Remove once eframe uses an epaint with it. See vendor/epaint/CRAFT_ANYTHING.md.
+epaint = { path = "vendor/epaint" }
