@@ -117,6 +117,10 @@ pub struct Session {
     /// Parent app session's `settings_rev` when this run session last synced with it (via
     /// [`Session::follow`]) or applied its own saved settings back to it.
     followed_app_settings_rev: Option<u64>,
+    /// Pre-save settings snapshot of a run session that has not yet synced with its parent app
+    /// (`followed_app_settings_rev` is `None`), used for strict disk reconciliation when the app
+    /// later becomes free. Cleared as soon as the run syncs with or pushes to the app.
+    unsynced_app_base: Option<Settings>,
 }
 
 impl Session {
@@ -169,6 +173,7 @@ impl Session {
         self.settings.clone_from(&app.settings);
         self.settings_stamp = app.settings_stamp;
         self.followed_app_settings_rev = Some(app.settings_rev);
+        self.unsynced_app_base = None;
         if let Some(plugins) = app.ext.get::<crate::plugins::Plugins>() {
             self.ext.insert(plugins);
         }
@@ -201,18 +206,33 @@ impl Session {
         self.followed_app_settings_rev
     }
 
+    pub(crate) fn unsynced_app_base(&self) -> Option<&Settings> {
+        self.unsynced_app_base.as_ref()
+    }
+
+    /// Record the pre-save settings snapshot for an unsynced run before its first save, so strict
+    /// disk reconciliation can tell whether the parent app's settings diverged while it was busy.
+    pub(crate) fn remember_unsynced_app_base(&mut self, before: Settings) {
+        if self.followed_app_settings_rev.is_none() && self.unsynced_app_base.is_none() {
+            self.unsynced_app_base = Some(before);
+        }
+    }
+
     /// Record the new parent app `settings_rev` after this run's own saved settings were applied
     /// to it, so a later push from this run does not mistake its own push for an app save.
     pub(crate) fn advance_followed_app_settings_rev(&mut self, expected: Option<u64>, next: u64) {
         if self.followed_app_settings_rev == expected {
             self.followed_app_settings_rev = Some(next);
+            self.unsynced_app_base = None;
         }
     }
 
-    /// Record the current `config.toml` stamp after this process saved `self.settings` to disk, so
-    /// subsequent checks don't needlessly re-parse our own write.
+    /// Clear the cached `config.toml` stamp and bump `settings_rev` after this process saved
+    /// `self.settings` to disk. Leaving the stamp unknown avoids recording another writer's stamp
+    /// if a concurrent write lands right after the save; the next check reads the file once and
+    /// applies whatever is on disk.
     pub fn refresh_settings_stamp(&mut self) {
-        self.settings_stamp = crate::settings::file_stamp(&self.settings_path());
+        self.settings_stamp = None;
         self.settings_rev = self.settings_rev.wrapping_add(1);
     }
 
@@ -224,24 +244,87 @@ impl Session {
         }
     }
 
+    /// Copy runtime-only flags (`engines.only_configured`, `not_loaded`) from `self.settings`
+    /// onto `settings` so comparisons and reloads preserve session-local flags.
+    fn with_runtime_flags(&self, mut settings: Settings) -> Settings {
+        settings.engines.only_configured = self.settings.engines.only_configured;
+        settings.not_loaded.clone_from(&self.settings.not_loaded);
+        settings
+    }
+
     /// Replace `self.settings` and `self.settings_stamp`, preserving runtime-only flags and
-    /// dropping any cached browser if `chromium` changed.
-    fn apply_settings_snapshot(&mut self, mut next: Settings, stamp: Option<crate::settings::SettingsStamp>) {
-        next.engines.only_configured = self.settings.engines.only_configured;
-        next.not_loaded.clone_from(&self.settings.not_loaded);
-        self.drop_site_browser_if_chromium_changed(&next);
-        self.settings = next;
+    /// dropping any cached browser if `chromium` changed. Bumps `settings_rev` only when settings
+    /// actually changed, so re-reading our own save after [`Session::refresh_settings_stamp`]
+    /// caches the file stamp without invalidating child runs' tracked revisions.
+    fn apply_settings_snapshot(&mut self, next: Settings, stamp: Option<crate::settings::SettingsStamp>) {
+        let next = self.with_runtime_flags(next);
+        if next != self.settings {
+            self.drop_site_browser_if_chromium_changed(&next);
+            self.settings = next;
+            self.settings_rev = self.settings_rev.wrapping_add(1);
+        }
         self.settings_stamp = stamp;
-        self.settings_rev = self.settings_rev.wrapping_add(1);
     }
 
     /// Apply settings saved by a child run engine ([`crate::Engine::for_a_run`]) back into this app
-    /// session only when `self.settings_rev` still matches `expected_rev` (the app revision the run
-    /// last synced with). Returns the new `settings_rev` when applied, or `None` when skipped as
-    /// stale so newer app saves or reloads are kept.
-    pub(crate) fn apply_saved_settings(&mut self, next: Settings, stamp: Option<crate::settings::SettingsStamp>, expected_rev: Option<u64>) -> Option<u64> {
-        if expected_rev != Some(self.settings_rev) {
-            log::debug!("skipping stale run settings push (expected app settings_rev {expected_rev:?}, current {})", self.settings_rev);
+    /// session when `self.settings_rev` still matches `expected_rev` (the app revision the run
+    /// last synced with). When the run has never synced with the app (`expected_rev` is `None`),
+    /// reconcile strictly against `config.toml` on disk (bypassing `settings_stamp`): accept the
+    /// push only when disk still matches `next` and this session's settings still match the run's
+    /// pre-save base, so newer app saves or pending edits are never overwritten. Returns the
+    /// current `settings_rev` when applied, or `None` when skipped as stale.
+    pub(crate) fn apply_saved_settings(
+        &mut self,
+        next: Settings,
+        stamp: Option<crate::settings::SettingsStamp>,
+        expected_rev: Option<u64>,
+        unsynced_base: Option<&Settings>,
+    ) -> Option<u64> {
+        match expected_rev {
+            Some(rev) if rev == self.settings_rev => {
+                self.apply_settings_snapshot(next, stamp);
+                Some(self.settings_rev)
+            }
+            Some(_) => {
+                log::debug!("skipping stale run settings push (expected app settings_rev {expected_rev:?}, current {})", self.settings_rev);
+                None
+            }
+            None => self.reconcile_unsynced_saved_settings(next, stamp, unsynced_base),
+        }
+    }
+
+    fn reconcile_unsynced_saved_settings(
+        &mut self,
+        next: Settings,
+        stamp: Option<crate::settings::SettingsStamp>,
+        unsynced_base: Option<&Settings>,
+    ) -> Option<u64> {
+        if self.settings.not_loaded.is_some() {
+            return None;
+        }
+        let base = unsynced_base?;
+        if self.with_runtime_flags(base.clone()) != self.settings {
+            log::debug!("skipping unsynced run settings push: app settings diverged from the run's base");
+            return None;
+        }
+        let path = self.settings_path();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) => {
+                log::debug!("skipping unsynced run settings push: couldn't read {}: {e}", path.display());
+                return None;
+            }
+        };
+        let disk = match crate::settings::read_settings(&text) {
+            Ok(settings) => self.with_runtime_flags(settings),
+            Err(e) => {
+                log::debug!("skipping unsynced run settings push: couldn't parse {}: {e}", path.display());
+                return None;
+            }
+        };
+        let next = self.with_runtime_flags(next);
+        if disk != next {
+            log::debug!("skipping unsynced run settings push: disk settings differ from the run's saved settings");
             return None;
         }
         self.apply_settings_snapshot(next, stamp);
@@ -922,5 +1005,61 @@ mod tests {
         assert!(unchanged.reload_settings_if_changed());
         assert_eq!(unchanged.settings.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/chromium-b")));
         assert!(!unchanged.reload_settings_if_changed());
+    }
+
+    /// `refresh_settings_stamp` leaves `settings_stamp` unknown so an external write landing right
+    /// after a save (even with the same length and mtime tick) is never recorded as ours and
+    /// skipped, while a subsequent check after an uncontested save keeps our saved settings and
+    /// runtime-only flags without spuriously bumping `settings_rev`.
+    #[test]
+    fn refresh_settings_stamp_applies_external_write_before_next_check() {
+        use std::path::PathBuf;
+
+        let dir = crate::testing::temp_dir();
+        let mut session = Session::isolated(&dir);
+        let path = session.settings_path();
+        session.settings.engines.only_configured = true;
+
+        // Case 1: external writer writes same-length content between `save_to` and `refresh_settings_stamp`.
+        session.settings.engines.tools.chromium = Some(PathBuf::from("/nowhere/saved-aaaa"));
+        session.settings.save_to(&path).unwrap();
+
+        let mut external = Settings::load_from(&path);
+        external.engines.tools.chromium = Some(PathBuf::from("/nowhere/ext-writer"));
+        external.save_to(&path).unwrap();
+
+        let rev_before = session.settings_rev();
+        session.refresh_settings_stamp();
+        assert!(session.settings_stamp().is_none(), "stamp stays unknown after save");
+        assert_eq!(session.settings_rev(), rev_before + 1, "save increments settings_rev");
+
+        assert!(session.reload_settings_if_changed(), "next check reads disk and applies the external write");
+        assert_eq!(session.settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/ext-writer")));
+        assert!(session.settings.engines.only_configured, "runtime-only flag survives reload");
+        assert!(!session.reload_settings_if_changed(), "stamp is cached after reading");
+
+        // Case 2: external write lands after `refresh_settings_stamp` and before the next check.
+        session.settings.engines.tools.chromium = Some(PathBuf::from("/nowhere/saved-bbbb"));
+        session.settings.save_to(&path).unwrap();
+        session.refresh_settings_stamp();
+
+        let mut external_after = Settings::load_from(&path);
+        external_after.engines.tools.chromium = Some(PathBuf::from("/nowhere/ext-second"));
+        external_after.save_to(&path).unwrap();
+
+        assert!(session.reload_settings_if_changed());
+        assert_eq!(session.settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/ext-second")));
+
+        // Case 3: uncontested save followed by a check keeps our settings without bumping `settings_rev`.
+        session.settings.engines.tools.chromium = Some(PathBuf::from("/nowhere/saved-cccc"));
+        session.settings.save_to(&path).unwrap();
+        session.refresh_settings_stamp();
+        let rev_after_save = session.settings_rev();
+
+        assert!(session.reload_settings_if_changed());
+        assert_eq!(session.settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/saved-cccc")));
+        assert!(session.settings.engines.only_configured);
+        assert_eq!(session.settings_rev(), rev_after_save, "re-reading identical saved settings does not spuriously bump settings_rev");
+        assert!(!session.reload_settings_if_changed());
     }
 }
