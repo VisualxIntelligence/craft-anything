@@ -10,6 +10,9 @@ mod note_progress;
 #[path = "stall_tests.rs"]
 mod stall;
 
+#[path = "turn_end_tests.rs"]
+mod turn_end;
+
 #[cfg(unix)]
 #[path = "empty_turn_tests.rs"]
 mod empty_turn;
@@ -654,6 +657,7 @@ fn a_note_written_for_the_hook_carries_its_answers() {
         root: ws.root.clone(),
         started: Instant::now(),
         activity,
+        held: Vec::new(),
     };
     let id = run.add_note("make it blue".into(), "make it blue".into(), Vec::new());
     let note = run.waiting().pop().unwrap();
@@ -688,6 +692,7 @@ fn bare_run(ws: &Workspace) -> RebuildRun {
         root: ws.root.clone(),
         started: Instant::now(),
         activity,
+        held: Vec::new(),
     }
 }
 
