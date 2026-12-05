@@ -228,7 +228,9 @@ pub fn clean_address(address: &str) -> Result<String, ToolError> {
 }
 
 // SDXL checkpoints were trained on fixed resolution buckets near one megapixel; 1344x768 is the
-// bucket nearest 16:9, so wide and tall pictures keep the sharpness 1024x576 loses.
+// bucket nearest 16:9, so wide and tall pictures keep the sharpness 1024x576 loses. Other model
+// families get the same sizes (a workflow file can override them), and regenerating an older
+// wide or tall asset returns these new dimensions.
 fn size(shape: Shape) -> (u32, u32) {
     match shape {
         Shape::Square => (1024, 1024),

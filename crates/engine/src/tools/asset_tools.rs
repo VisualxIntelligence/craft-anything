@@ -73,7 +73,7 @@ fn summaries() -> &'static (String, String) {
         let (picture, picture_model) = c.image_model(None).map(|m| (m.cost(Shape::Square), m.name.as_str())).unwrap_or((0.0, "the default model"));
         let (textured, faces) = c.model_3d(None).map(|m| (m.cost(true), m.faces())).unwrap_or((0.0, 48..=20_000));
         let image = format!(
-            "Make a picture with the picture model chosen in Settings and save it as a PNG inside app/: a texture, a sky or background, an icon, a title screen or concept art. shape: square (default), wide (16:9) or tall (9:16), each about one megapixel. On the person's own ComfyUI server a picture is free and needs no key; with fal.ai ({picture_model}) it costs {}, counted against the project's asset budget. Describe original designs in the original's style; never ask for recognisable characters, logos or brand artwork. Returns where it was saved, the cost and the budget left.",
+            "Make a picture with the picture model chosen in Settings and save it as a PNG inside app/: a texture, a sky or background, an icon, a title screen or concept art. shape: square (default), wide (about 16:9) or tall (about 9:16). On the person's own ComfyUI server a picture is free and needs no key; with fal.ai ({picture_model}) it costs {}, counted against the project's asset budget. Describe original designs in the original's style; never ask for recognisable characters, logos or brand artwork. Returns where it was saved, the cost and the budget left.",
             about_usd(picture)
         );
         let model = format!(
@@ -453,7 +453,7 @@ mod tests {
         // The default picture model's name and price, and the default 3D model's.
         assert_eq!(
             summaries().0,
-            "Make a picture with the picture model chosen in Settings and save it as a PNG inside app/: a texture, a sky or background, an icon, a title screen or concept art. shape: square (default), wide (16:9) or tall (9:16), each about one megapixel. On the person's own ComfyUI server a picture is free and needs no key; with fal.ai (Nano Banana Pro) it costs about $0.15, counted against the project's asset budget. Describe original designs in the original's style; never ask for recognisable characters, logos or brand artwork. Returns where it was saved, the cost and the budget left."
+            "Make a picture with the picture model chosen in Settings and save it as a PNG inside app/: a texture, a sky or background, an icon, a title screen or concept art. shape: square (default), wide (about 16:9) or tall (about 9:16). On the person's own ComfyUI server a picture is free and needs no key; with fal.ai (Nano Banana Pro) it costs about $0.15, counted against the project's asset budget. Describe original designs in the original's style; never ask for recognisable characters, logos or brand artwork. Returns where it was saved, the cost and the budget left."
         );
         assert_eq!(
             summaries().1,
