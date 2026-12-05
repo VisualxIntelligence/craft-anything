@@ -380,8 +380,15 @@ fn cargo_programs(app: &Path) -> Vec<String> {
         if let Some(d) = pkg.get("default-run").and_then(|d| d.as_str()) {
             default_run.push(d.to_string());
         }
-        // [dependencies] and per-platform [target.'cfg(..)'.dependencies].
-        let per_target = t.get("target").and_then(|x| x.as_table()).into_iter().flat_map(|ts| ts.values().filter_map(|v| v.get("dependencies")));
+        // [dependencies] and the per-platform [target.'cfg(..)'.dependencies] tables Cargo
+        // selects here; another target's window crate must not make this package windowed.
+        let per_target = t
+            .get("target")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flat_map(|tables| tables.iter())
+            .filter(|(key, _)| cargo_target_matches(key.as_str()))
+            .filter_map(|(_, table)| table.get("dependencies"));
         let uses_window =
             t.get("dependencies").into_iter().chain(per_target).filter_map(|d| d.as_table()).any(|d| d.keys().any(|k| WINDOW_CRATES.contains(&k.as_str())));
         if uses_window {
@@ -885,6 +892,43 @@ eframe = "0.37"
         let deps = cargo_dependencies(d.path());
         assert!(deps.contains(&"eframe".to_string()), "{host}");
         assert!(!deps.contains(&"bevy".to_string()), "{other}");
+    }
+}
+
+#[cfg(test)]
+mod program_tests {
+    use super::cargo_programs;
+
+    fn workspace(member_manifest: &str) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Cargo.toml"), "[workspace]\nmembers = [\"cli\", \"gui\"]\n").unwrap();
+        for (dir, manifest) in [("cli", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n"), ("gui", member_manifest)] {
+            let root = d.path().join(dir);
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("Cargo.toml"), manifest).unwrap();
+            std::fs::write(root.join("src/main.rs"), "").unwrap();
+        }
+        d
+    }
+
+    /// Cargo doesn't select another target's table, so the package there isn't windowed here.
+    #[test]
+    fn a_window_crate_for_another_target_does_not_move_a_member_ahead() {
+        let (active, inactive) = if cfg!(windows) { ("cfg(windows)", "cfg(unix)") } else { ("cfg(unix)", "cfg(windows)") };
+        let gui = |target: &str| format!("[package]\nname = \"viewer\"\nversion = \"0.1.0\"\n[target.'{target}'.dependencies]\nwinit = \"0.30\"\n");
+        let d = workspace(&gui(inactive));
+        assert_eq!(cargo_programs(d.path()), ["tool", "viewer"], "another target's winit doesn't count");
+        std::fs::write(d.path().join("gui").join("Cargo.toml"), gui(active)).unwrap();
+        assert_eq!(cargo_programs(d.path()), ["viewer", "tool"], "this target's winit does");
+    }
+
+    /// A negated `cfg` for a value this code knows is false here is active, so its window crate
+    /// counts; a value it couldn't read would leave the table out.
+    #[test]
+    fn a_negated_known_target_value_still_selects_its_table() {
+        let gui = "[package]\nname = \"viewer\"\nversion = \"0.1.0\"\n[target.'cfg(not(target_vendor = \"espressif\"))'.dependencies]\nwinit = \"0.30\"\n";
+        let expected = if cfg!(target_vendor = "espressif") { ["tool", "viewer"] } else { ["viewer", "tool"] };
+        assert_eq!(cargo_programs(workspace(gui).path()), expected, "the active table's winit counts");
     }
 }
 

@@ -914,7 +914,8 @@ or a target triple). Read the tables the host selects as well as `[dependencies]
 ones for another target out so their libraries aren't taken for installed. `target_env` can be
 the empty string (macOS, for one), and `target_abi` names the ABI (`""` on most targets, `eabihf`
 or `eabi` on embedded ones, `macabi` for Mac Catalyst); read both as known keys so an ABI-gated
-library counts.
+library counts. The program picker reads the same selected tables: a window crate from another
+platform's table must not make a console member the app to start.
 
 **More than one way to build the engine.** The CLI's `commands` listing built its own engine
 from default settings, so it missed the plugins (and the person's settings) every other command
