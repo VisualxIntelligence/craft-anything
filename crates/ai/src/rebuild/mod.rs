@@ -968,6 +968,8 @@ impl Worker {
         let remote = remote_host.is_some();
         if api.is_none() {
             let adapter = opts.adapters.for_backend(&entry.config.model, &entry.options);
+            let auto_mode = self.engine.session().settings.auto_mode;
+            commands_can_be_refused(adapter.as_ref(), &entry.config.name, ws, auto_mode)?;
             if let Some(host) = remote_host {
                 adapter.check_remote_tool_server(host, &self.stop)?;
                 // The settings check may be slow (one ssh read), so it follows the run's stop.
@@ -1873,6 +1875,19 @@ fn unchecked_build_error(e: ToolError) -> ToolError {
         out = out.with_details(details);
     }
     out
+}
+
+/// A project that refuses commands (Approvals: Commands = Refuse) is held to that only by a builder
+/// that asks the host before every command. One that can run some on its own (Qwen Code's
+/// read-only ones, or those its own saved allow rules cover) would run them anyway, so the run
+/// stops before it starts and says how to go on.
+fn commands_can_be_refused(adapter: &dyn crate::cli_agents::adapters::AgentAdapter, name: &str, ws: &Workspace, auto_mode: bool) -> Result<(), ToolError> {
+    use craft_anything_engine::workspace::{ActionKind, Approval};
+    if adapter.runs_some_commands_unasked() && ws.manifest.approval(ActionKind::Commands, auto_mode) == Approval::Refuse {
+        return Err(ToolError::invalid(format!("This project refuses commands, but {name} can run some commands without asking first."))
+            .with_remediation("Build with another AI, or change this project's Approvals so commands are asked about (or allowed), then try again."));
+    }
+    Ok(())
 }
 
 fn not_working(ws: &Workspace) -> ToolError {

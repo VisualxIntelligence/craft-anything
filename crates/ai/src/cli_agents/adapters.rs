@@ -15,6 +15,7 @@ mod hermes;
 mod kimi_code;
 mod maki;
 mod opencode;
+mod qwen;
 mod zcode;
 pub use aider::Aider;
 pub use antigravity::Antigravity;
@@ -26,6 +27,7 @@ pub use hermes::Hermes;
 pub use kimi_code::KimiCode;
 pub use maki::Maki;
 pub use opencode::OpenCode;
+pub use qwen::Qwen;
 pub use zcode::ZCode;
 
 /// What a run's arguments are built from.
@@ -139,6 +141,13 @@ pub trait AgentAdapter: Send + Sync {
     /// process starts. The refusal is kept on the conversation and reported by `send`.
     fn validate_options(&self, _options: &BackendOptions) -> Result<(), ToolError> {
         Ok(())
+    }
+    /// Whether this agent can run some shell commands on its own, without asking the host, so a
+    /// project that refuses commands (Approvals: Commands = Refuse) can't be held to that choice.
+    /// Such a project is not started with this agent. The default is `false`: every command goes
+    /// through the host's approval.
+    fn runs_some_commands_unasked(&self) -> bool {
+        false
     }
     /// Refuse an access mode this agent cannot hold. The default allows every mode. A refusal
     /// is kept beside [`validate_options`](Self::validate_options) and reported by `send`.
@@ -361,6 +370,7 @@ impl AgentAdapters {
                 Arc::new(Devin),
                 Arc::new(KimiCode),
                 Arc::new(ZCode::new()),
+                Arc::new(Qwen),
             ],
         }
     }
