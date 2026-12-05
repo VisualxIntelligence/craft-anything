@@ -455,5 +455,7 @@ fn next_check(api_loop: bool) -> &'static str {
 pub(super) fn follow_up(message: &str, kind: &dyn TargetKind, api_loop: bool) -> String {
     let build = kind.rebuild_words();
     let check = next_check(api_loop);
-    format!("The person asks: \"{message}\"\n\nMake the change in app/, then {build}, fix any errors. {check} Reply with 1-3 plain sentences on what changed.")
+    format!(
+        "The person asks: \"{message}\"\n\nIf the message only asks a question, answer it without changing files. Otherwise, make the requested change in app/, then {build}, fix any errors. {check} Reply with 1-3 plain sentences answering the question or saying what changed."
+    )
 }
