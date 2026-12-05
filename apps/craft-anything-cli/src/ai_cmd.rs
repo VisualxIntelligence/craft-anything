@@ -4,7 +4,7 @@ use crate::output::Format;
 use crate::{Cli, INTERRUPTED, emit, fail, make_engine, out};
 use clap::{Args, Subcommand};
 use craft_anything_ai::raw::RawLog;
-use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendKind, BackendOptions, Effort};
+use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendKind, BackendOptions, Effort, Vision};
 use craft_anything_evidence::ToolError;
 use serde_json::{Value, json};
 use std::io::{Read as _, Write as _};
@@ -127,6 +127,9 @@ pub enum AiCommand {
     /// or full (every tool). Auto gives a local model the lean list below a 64k window and every
     /// tool from there; a paid service always gets every tool.
     Tools { name: String, list: Option<String> },
+    /// Say whether an API backend's model sees pictures: `yes`, `no`, or `auto` (what its server
+    /// says; Claude does); leave it out to see the setting and what its server says.
+    Vision { name: String, sees: Option<String> },
     /// Send a tiny request and report latency. With a name it tests that saved backend; without
     /// one, `--kind` (and `--base-url` for openai_compatible) tests a service that isn't added.
     Test {
@@ -569,6 +572,33 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
                     let auto = if by_window { "lean below a 64k window, full from there" } else { "full" };
                     emit(&json!({"name": name, "tools": list.as_str(), "auto": auto}), f);
                     0
+                }
+                Err(e) => fail(&e, f),
+            }
+        }
+        AiCommand::Vision { name, sees: None } => match hub.vision(name) {
+            Ok(v) => {
+                // Over ssh on Auto, `sees` is null: a build asks the server through its tunnel.
+                emit(
+                    &json!({
+                        "name": name, "vision": v.setting.as_str(), "sees": v.sees(), "over_ssh": v.over_ssh,
+                        "server_says": v.read.map(|r| r.sees), "source": v.read.map(|r| r.source),
+                    }),
+                    f,
+                );
+                0
+            }
+            Err(e) => fail(&e, f),
+        },
+        AiCommand::Vision { name, sees: Some(sees) } => {
+            let Some(setting) = Vision::parse(sees) else {
+                let e = ToolError::invalid(format!("{sees:?} isn't a vision setting.")).with_remediation("Use auto, yes or no.");
+                return fail(&e, f);
+            };
+            match hub.set_vision(name, Some(setting)) {
+                Ok(found) => {
+                    emit(&json!({"name": name, "vision": setting.as_str(), "found": found}), f);
+                    if found { 0 } else { 1 }
                 }
                 Err(e) => fail(&e, f),
             }
