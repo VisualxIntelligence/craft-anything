@@ -2006,6 +2006,12 @@ Owner: maintainers · Status: in progress
       that loosens nothing of the build's (the remote tool server has no project or inbox). Check
       it before a build once a release has it: version numbers can't tell (`main` says 0.4.0), so
       ask the CLI itself
+- [x] Only the person gives what a build may do. An agent (an MCP client, or a CLI a builder
+      runs) can't answer an approval card, though it may still answer the builder's questions;
+      it may read, lower or turn off a project's asset spending, never raise the budget or turn
+      generation on; and the CLI ignores `--allow-run` when an agent runs it, saying so on
+      stderr. The person answers and loosens these in the app or with the CLI, as before; the
+      idea came from PR #503
 
 ### R2.9 Everyday use: typing, projects, settings
 Owner: maintainers · Status: in progress

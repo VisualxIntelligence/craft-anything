@@ -1310,6 +1310,14 @@ any session lock is held (`AiHub::ensure_session_id`), and test a restart keeps 
 
 ## Agent tooling
 
+**A tool that loosens what the person allows took any caller's word.** `project_approvals_set`
+refused an agent's loosening, but `project_inbox_answer`, `project_assets_budget` and
+`project_assets_allow` didn't, and a CLI a builder ran honoured `--allow-run`: a builder could
+approve its own publish, spend past its budget or run code without the person. A tool that
+changes what the person allows must check `ctx.caller` and let `Mcp` and `Agent` only tighten
+it; a CLI flag that grants consent must do nothing under `CRAFT_ANYTHING_AGENT`. Test both
+callers and the person.
+
 **Shared CLI efforts reached Claude unchanged.** Keep CLI-only levels available for agents, but
 normalize at the provider boundary; test serialized requests for known and unknown model families.
 

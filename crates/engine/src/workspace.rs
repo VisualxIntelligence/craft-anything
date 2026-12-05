@@ -1138,10 +1138,20 @@ impl Workspace {
     /// actions always allowed): start from what's on disk, apply `f` and save. This is the only
     /// way they change.
     pub fn set_person(&mut self, f: impl FnOnce(&mut Manifest)) -> Result<(), ToolError> {
+        self.try_set_person(|m| {
+            f(m);
+            Ok(())
+        })
+    }
+
+    /// As [`Workspace::set_person`], but `f` sees the person's fields as saved now and may refuse
+    /// the change (nothing is written then). A check of what may change belongs here, not on an
+    /// earlier read: the person may have saved since.
+    pub fn try_set_person(&mut self, f: impl FnOnce(&mut Manifest) -> Result<(), ToolError>) -> Result<(), ToolError> {
         if let Ok(disk) = Workspace::open(&self.root) {
             self.manifest.take_person_fields(&disk.manifest);
         }
-        f(&mut self.manifest);
+        f(&mut self.manifest)?;
         self.write_manifest(&self.manifest)
     }
 
@@ -2424,6 +2434,16 @@ mod tests {
         run.set_person(|m| m.asset_budget_usd = 25.0).unwrap();
         let disk = Workspace::open(&run.root).unwrap().manifest;
         assert_eq!((disk.asset_budget_usd, disk.generate_assets), (25.0, true));
+        // A check made while saving sees what the person saved since, and a refusal writes nothing.
+        Workspace::open(&run.root).unwrap().set_person(|m| m.asset_budget_usd = 1.0).unwrap();
+        let seen = std::cell::Cell::new(f64::NAN);
+        let refused = run.try_set_person(|m| {
+            seen.set(m.asset_budget_usd);
+            Err(ToolError::invalid("refused"))
+        });
+        assert!(refused.is_err());
+        assert!(seen.get() < 25.0, "the check saw the old copy's budget: {}", seen.get());
+        assert!(Workspace::open(&run.root).unwrap().manifest.asset_budget_usd < 25.0, "nothing was written");
     }
 
     #[test]

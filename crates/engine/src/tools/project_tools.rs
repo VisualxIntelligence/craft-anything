@@ -3,7 +3,7 @@
 //! app. Ids follow docs/tool-ids.md.
 
 use crate::feed;
-use crate::inbox::{Answer, Inbox};
+use crate::inbox::{Answer, Inbox, RequestKind};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use crate::workspace::{ACTION_KINDS, ActionKind, Approval, ProjectUsage, USAGE_FILE, Workspace};
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -48,7 +48,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "project_inbox_answer",
             title: "Answer a project's question",
-            summary: "Answer a question or approval a project is waiting on (an id from project_show): a choice or text for questions, allow (and always) for approvals. The answer reaches a running build at once and is kept in the project's conversation.",
+            summary: "Answer a question or approval a project is waiting on (an id from project_show): a choice or text for questions, allow (and always) for approvals. The answer reaches a running build at once and is kept in the project's conversation. Anyone may answer a question; only the person answers an approval (an agent's call is refused).",
             beginner: "Answers a question the builder asked you.",
             toolset: Toolset::Projects,
             effects: Effects::WRITES_FILESYSTEM.union(Effects::CHANGES_UI_STATE),
@@ -169,7 +169,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "project_assets_budget",
             title: "Set a project's asset budget",
-            summary: "Set what a project may spend on generated pictures and 3D models (US dollars), or read it with no amount. Shows what's been spent so far.",
+            summary: "Set what a project may spend on generated pictures and 3D models (US dollars), or read it with no amount. Shows what's been spent so far. Only the person raises it: an agent's call may only read or lower it.",
             beginner: "Changes how much a project may spend on generated art.",
             toolset: Toolset::Projects,
             effects: Effects::WRITES_FILESYSTEM,
@@ -180,7 +180,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "project_assets_allow",
             title: "Let a project generate assets",
-            summary: "Turn on or off whether the builder may generate pictures and 3D models for a project (paid per asset from its asset budget, and only with an asset provider's key), or read it with no value. Off until the person turns it on.",
+            summary: "Turn on or off whether the builder may generate pictures and 3D models for a project (paid per asset from its asset budget, and only with an asset provider's key), or read it with no value. Off until the person turns it on: an agent's call may only read it or turn it off.",
             beginner: "Chooses whether your game may get generated pictures and 3D models.",
             toolset: Toolset::Projects,
             effects: Effects::WRITES_FILESYSTEM,
@@ -296,14 +296,28 @@ pub struct BudgetParams {
     pub budget_usd: Option<f64>,
 }
 
-fn project_assets_budget(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+/// An AI caller: an MCP client, or a CLI a coding agent Craft Anything started runs. What the
+/// person allows (approvals, asset spending) is theirs to loosen; such a caller may only tighten it.
+fn agent(ctx: &Ctx<'_>) -> bool {
+    matches!(ctx.caller, crate::Caller::Mcp | crate::Caller::Agent)
+}
+
+fn project_assets_budget(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: BudgetParams = parse_params(params)?;
     let mut ws = open(&p.project)?;
     if let Some(b) = p.budget_usd {
         if !b.is_finite() || !(0.0..=10_000.0).contains(&b) {
             return Err(ToolError::invalid("budget_usd must be between 0 and 10000."));
         }
-        ws.set_person(|m| m.asset_budget_usd = b)?;
+        let agent = agent(ctx);
+        ws.try_set_person(|m| {
+            if agent && b > m.asset_budget_usd {
+                return Err(ToolError::new(ErrorCode::NoPermission, "An agent can't raise what this project may spend on generated assets.")
+                    .with_remediation("Ask the person to change it in the app (the project's asset budget) or with the CLI. An agent may lower it."));
+            }
+            m.asset_budget_usd = b;
+            Ok(())
+        })?;
     }
     Ok(ToolOutput::Value(json!({"budget_usd": ws.manifest.asset_budget_usd, "spent_usd": ws.assets_spent()})))
 }
@@ -318,11 +332,19 @@ pub struct AllowAssetsParams {
     pub allow: Option<bool>,
 }
 
-fn project_assets_allow(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+fn project_assets_allow(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: AllowAssetsParams = parse_params(params)?;
     let mut ws = open(&p.project)?;
     if let Some(allow) = p.allow {
-        ws.set_person(|m| m.generate_assets = allow)?;
+        let agent = agent(ctx);
+        ws.try_set_person(|m| {
+            if agent && allow && !m.generate_assets {
+                return Err(ToolError::new(ErrorCode::NoPermission, "An agent can't turn on generated assets for this project.")
+                    .with_remediation("Ask the person to turn it on in the app (the project's assets) or with the CLI. An agent may turn it off."));
+            }
+            m.generate_assets = allow;
+            Ok(())
+        })?;
     }
     Ok(ToolOutput::Value(json!({"generate_assets": ws.manifest.generate_assets})))
 }
@@ -465,21 +487,24 @@ fn project_approvals_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
             // to loosen, from the app or the CLI. Checked with Auto mode on and off, so switching it
             // later doesn't hand over what the agent changed (an unchosen kind set to its default
             // now, or a refusal given back to a default that asks).
-            let agent = matches!(ctx.caller, crate::Caller::Mcp | crate::Caller::Agent);
-            let looser = [true, false]
-                .into_iter()
-                .any(|auto| chosen.unwrap_or_else(|| kind.default_in(auto)).strictness() < ws.manifest.approval(kind, auto).strictness());
-            if agent && looser {
-                return Err(ToolError::new(ErrorCode::NoPermission, format!("An agent can't loosen what \"{}\" gets in this project.", kind.name()))
-                    .with_remediation("Ask the person to change it in the app (the project's approvals) or with the CLI."));
-            }
-            ws.set_person(|m| match chosen {
-                Some(a) => {
-                    m.approvals.insert(kind, a);
+            // Compared with the approvals as saved now, in the save itself.
+            let agent = agent(ctx);
+            ws.try_set_person(|m| {
+                let looser =
+                    [true, false].into_iter().any(|auto| chosen.unwrap_or_else(|| kind.default_in(auto)).strictness() < m.approval(kind, auto).strictness());
+                if agent && looser {
+                    return Err(ToolError::new(ErrorCode::NoPermission, format!("An agent can't loosen what \"{}\" gets in this project.", kind.name()))
+                        .with_remediation("Ask the person to change it in the app (the project's approvals) or with the CLI."));
                 }
-                None => {
-                    m.approvals.remove(&kind);
+                match chosen {
+                    Some(a) => {
+                        m.approvals.insert(kind, a);
+                    }
+                    None => {
+                        m.approvals.remove(&kind);
+                    }
                 }
+                Ok(())
             })?;
         }
         (Some(_), None) => return Err(ToolError::invalid("mode is needed with kind: allow, ask, refuse or default")),
@@ -623,10 +648,17 @@ fn project_show(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     Ok(ToolOutput::Value(out))
 }
 
-fn project_inbox_answer(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+fn project_inbox_answer(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: AnswerParams = parse_params(params)?;
     let ws = open(&p.project)?;
     let inbox = Inbox::new(ws.inbox_dir());
+    // An approval lets the builder do what the person is asked about (spend past the budget,
+    // publish, run code), so only the person answers one. A request that has ended reports why
+    // when answered below.
+    if agent(ctx) && inbox.request_kind(&p.id)? == Some(RequestKind::Approval) {
+        return Err(ToolError::new(ErrorCode::NoPermission, "An agent can't answer an approval: only the person allows what the builder asked for.")
+            .with_remediation("Ask the person to answer it in the app (the project's inbox) or with the CLI. An agent may answer the builder's questions."));
+    }
     let answer = Answer { choice: p.choice, text: p.text, allow: p.allow, always: p.always };
     let shown = match answer.allow {
         Some(true) if answer.always => "Always allowed".to_string(),
@@ -708,7 +740,6 @@ fn folder_to_open(ws: &Workspace, app: bool, pin: Option<u32>) -> Result<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inbox::RequestKind;
     use crate::workspace::TargetRef;
     use crate::{CallOptions, Caller, Engine};
 
@@ -838,6 +869,62 @@ mod tests {
         assert!(Workspace::open(&ws.root).unwrap().manifest.generate_assets, "saved with the project");
         assert_eq!(call(json!({"project": ws.root, "allow": false})).unwrap()["generate_assets"], false);
         assert!(call(json!({"project": ws.root, "allow": "yes"})).is_err());
+    }
+
+    /// An approval is the person's to give: an agent (over MCP, or a CLI a builder runs) can't
+    /// answer one, though it may answer a question; the person can answer either.
+    #[test]
+    fn only_the_person_answers_an_approval() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Game", "A game", TargetRef::None).unwrap();
+        let inbox = Inbox::new(ws.inbox_dir());
+        let e = Engine::new(crate::testing::session());
+        let answer = |caller, id: &str, p: Value| {
+            let mut p = p;
+            p["project"] = json!(ws.root);
+            p["id"] = json!(id);
+            e.call("project_inbox_answer", p, CallOptions::new(caller))
+        };
+        for caller in [Caller::Mcp, Caller::Agent] {
+            let approval = inbox.post(RequestKind::Approval, "Run `npm publish`", "", vec![], false, Some("publish".into())).unwrap();
+            let refused = answer(caller, &approval, json!({"allow": true})).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::NoPermission, "{caller:?}: {refused:?}");
+            assert!(inbox.pending().iter().any(|r| r.id == approval), "{caller:?}: the approval still waits");
+            let question = inbox.post(RequestKind::Question, "Blue or red?", "", vec!["Blue".into()], true, None).unwrap();
+            assert!(answer(caller, &question, json!({"choice": "Blue"})).is_ok(), "{caller:?} may answer a question");
+            // The person answers the approval.
+            assert!(answer(Caller::Cli, &approval, json!({"allow": true})).is_ok());
+            assert!(inbox.pending().is_empty());
+        }
+    }
+
+    /// What a project may spend on generated assets is the person's to loosen: an agent may read
+    /// it, lower the budget and turn generation off, never the other way.
+    #[test]
+    fn an_agent_may_only_tighten_asset_spending() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Game", "A game", TargetRef::None).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let call = |caller, id: &str, p: Value| e.call(id, p, CallOptions::new(caller));
+        let saved = || Workspace::open(&ws.root).unwrap().manifest;
+        for caller in [Caller::Mcp, Caller::Agent] {
+            let before = saved().asset_budget_usd;
+            let raised = call(caller, "project_assets_budget", json!({"project": ws.root, "budget_usd": before + 10.0})).unwrap_err();
+            assert_eq!(raised.code, ErrorCode::NoPermission, "{caller:?}: {raised:?}");
+            assert_eq!(saved().asset_budget_usd, before, "{caller:?}: unchanged");
+            assert!(call(caller, "project_assets_budget", json!({"project": ws.root, "budget_usd": before / 2.0})).is_ok());
+            assert!(saved().asset_budget_usd < before, "{caller:?} may lower it");
+
+            assert!(!saved().generate_assets);
+            let on = call(caller, "project_assets_allow", json!({"project": ws.root, "allow": true})).unwrap_err();
+            assert_eq!(on.code, ErrorCode::NoPermission, "{caller:?}: {on:?}");
+            assert!(!saved().generate_assets, "{caller:?}: still off");
+            // The person turns it on and raises the budget again; the agent may turn it off.
+            call(Caller::Cli, "project_assets_allow", json!({"project": ws.root, "allow": true})).unwrap();
+            call(Caller::Cli, "project_assets_budget", json!({"project": ws.root, "budget_usd": before})).unwrap();
+            assert!(call(caller, "project_assets_allow", json!({"project": ws.root, "allow": false})).is_ok());
+            assert!(!saved().generate_assets, "{caller:?} may turn it off");
+        }
     }
 
     #[test]

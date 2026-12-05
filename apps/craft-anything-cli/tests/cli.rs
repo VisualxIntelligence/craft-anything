@@ -220,6 +220,30 @@ fn the_cli_inside_an_agent_cant_loosen_a_projects_approvals() {
     assert_eq!(saved(), Some(Approval::Allow));
 }
 
+/// `--allow-run` is the person's OK: a builder running our CLI with it still needs consent for a
+/// tool that runs code, and is told the flag was ignored; the person's own run gets past consent.
+#[test]
+fn allow_run_does_nothing_for_the_cli_inside_an_agent() {
+    let cfg = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().to_str().unwrap();
+    for args in [["--allow-run", "project-play", "--project", project], ["project-play", "--project", project, "--allow-run"]] {
+        let run = |agent: bool| {
+            let p = Process::new(env!("CARGO_BIN_EXE_craft-anything-cli")).args(args).env("CRAFT_ANYTHING_CONFIG_DIR", cfg.path());
+            let p = if agent { p.env(craft_anything_engine::AGENT_ENV, "1") } else { p.env_remove(craft_anything_engine::AGENT_ENV) };
+            p.timeout(Duration::from_secs(60)).run().unwrap()
+        };
+        let code = |out: &Output| serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"]["code"].clone();
+        let agent = run(true);
+        assert_eq!(code(&agent), "consent_required", "{args:?}: {}", agent.stdout_text());
+        assert!(agent.stderr_text().contains("--allow-run"), "{args:?}: the agent is told why: {}", agent.stderr_text());
+        // The person's run passes consent and fails later: the folder holds no project.
+        let person = run(false);
+        assert!(!person.success);
+        assert_ne!(code(&person), "consent_required", "{args:?}: {}", person.stdout_text());
+    }
+}
+
 #[test]
 fn target_tools_open_then_close_and_project_journal() {
     let cfg = tempfile::tempdir().unwrap();

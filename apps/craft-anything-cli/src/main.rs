@@ -238,6 +238,19 @@ fn caller() -> Caller {
     if std::env::var_os(craft_anything_engine::AGENT_ENV).is_some() { Caller::Agent } else { Caller::Cli }
 }
 
+/// Whether `--allow-run`, when `asked` for, holds for `caller`. It is the person's OK for tools
+/// that run code or change this computer, so a coding agent running this CLI can't give it to
+/// itself: for an agent the flag does nothing, and the agent is told so on stderr.
+fn allow_run_for(caller: Caller, asked: bool) -> bool {
+    if asked && caller == Caller::Agent {
+        eprintln!(
+            "craft-anything-cli: --allow-run is ignored: a coding agent started by Craft Anything is running this command, and only the person can allow tools that run code or change this computer. Ask the person to approve it in the app, or to run the command themselves."
+        );
+        return false;
+    }
+    asked
+}
+
 /// A cancel token that trips on Ctrl-C.
 pub fn interrupt_token() -> CancelToken {
     let token = CancelToken::default();
@@ -251,7 +264,8 @@ pub fn interrupt_token() -> CancelToken {
     token
 }
 
-fn run(cli: Cli) -> u8 {
+fn run(mut cli: Cli) -> u8 {
+    cli.allow_run = allow_run_for(caller(), cli.allow_run);
     let f = cli.format();
     match &cli.command {
         // Runs after every tool call of a builder: no engine, nothing but the hook's JSON on stdout.
@@ -486,14 +500,14 @@ fn tool(cli: &Cli, args: &[String], f: Format) -> u8 {
     let Some((name, rest)) = args.split_first() else { return usage("missing command") };
     // Global flags written after the tool name land here; pick them out.
     let mut f = f;
-    let (mut allow_run, mut deep, mut clean_room) = (cli.allow_run, cli.deep, cli.clean_room);
+    let (mut allow_run_after, mut deep, mut clean_room) = (false, cli.deep, cli.clean_room);
     let mut rest_args = Vec::new();
     let mut it = rest.iter().peekable();
     // `--format` and `--project` are left to tool_args when the tool has an option of that name
     // (`project-show --project <folder>`); otherwise they're the global flags.
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--allow-run" => allow_run = true,
+            "--allow-run" => allow_run_after = true,
             "--deep" => deep = true,
             "--clean-room" => clean_room = true,
             "--json" if it.peek().is_none_or(|n| !(n.starts_with('{') || n.starts_with('@') || n.as_str() == "-")) => f = Format::Json,
@@ -505,6 +519,8 @@ fn tool(cli: &Cli, args: &[String], f: Format) -> u8 {
     if deep && clean_room {
         return usage("--deep and --clean-room can't be used together");
     }
+    // `run` already settled a --allow-run given before the tool name.
+    let allow_run = cli.allow_run || allow_run_for(caller(), allow_run_after);
     let mut cli = Cli { format: f, json: false, project: cli.project.clone(), allow_run, deep, clean_room, command: Command::Commands };
     let mut engine = match make_engine(cli.project.as_deref(), cli.deep_for_run()) {
         Ok(e) => e,

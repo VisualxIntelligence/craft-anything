@@ -861,7 +861,8 @@ Other graphics cards draw as before.
 
 Rebuild runs save the project's conversation in the versioned `feed.json`, including runs from
 the CLI. `project_show` reads it with `offset`/`limit` paging, and `project_inbox_answer` answers
-waiting questions and approvals. These tools are available through the engine, CLI and MCP.
+waiting questions and approvals; only the person answers an approval (an MCP client or a CLI a
+builder runs gets `no_permission`). These tools are available through the engine, CLI and MCP.
 
 `engines_list` reports external and game-engine readiness; `engines_install` installs Ghidra,
 Godot and pinned engines. Unity and Unreal still need their vendor's installer and account:
