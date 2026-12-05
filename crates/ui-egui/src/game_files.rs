@@ -545,7 +545,12 @@ mod tests {
         let mut name = b"game-".to_vec();
         name.push(0xFF);
         let folder = d.path().join(std::ffi::OsString::from_vec(name));
-        std::fs::create_dir(&folder).unwrap();
+        // APFS refuses non-UTF-8 names (EILSEQ), so on macOS the picker can never hand such a
+        // folder over and there is nothing to refuse (#2776); the check stays live on Linux.
+        if let Err(e) = std::fs::create_dir(&folder) {
+            assert_eq!(e.raw_os_error(), Some(92), "only EILSEQ may skip this test: {e}");
+            return;
+        }
         assert!(folder.to_str().is_none(), "the folder's name isn't text");
         let (_d2, a, _b) = two_folders();
         let mut app = app();

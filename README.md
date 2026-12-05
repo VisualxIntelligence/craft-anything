@@ -242,7 +242,8 @@ only takes it off the list.
 > - **Works today:** the desktop app (Simple and Advanced), the CLI and the MCP server; the
 >   Study → Build → Check → Ready workflow for websites, apps and games with Claude Code as the
 >   builder; website checks at three screen widths; game rebuilds in Unity, Unreal or Godot; Deep
->   mode with Ghidra; generated pictures and 3D models (opt-in, your own fal.ai key); plugins (MCP
+>   mode with Ghidra; generated pictures and 3D models (opt-in, your own fal.ai key, or pictures
+>   from your own ComfyUI server at no cost); plugins (MCP
 >   servers, and WASM components in builds with the `wasm-plugins` option).
 > - **Partly there:** building with API keys and other coding agents (built, not yet run live),
 >   behaviour checks for apps and games, a few engine tools tested only against stand-ins.

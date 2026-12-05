@@ -227,11 +227,15 @@ pub fn clean_address(address: &str) -> Result<String, ToolError> {
     }
 }
 
+// SDXL checkpoints were trained on fixed resolution buckets near one megapixel; 1344x768 is the
+// bucket nearest 16:9, so wide and tall pictures keep the sharpness 1024x576 loses. Other model
+// families get the same sizes (a workflow file can override them), and regenerating an older
+// wide or tall asset returns these new dimensions.
 fn size(shape: Shape) -> (u32, u32) {
     match shape {
         Shape::Square => (1024, 1024),
-        Shape::Wide => (1024, 576),
-        Shape::Tall => (576, 1024),
+        Shape::Wide => (1344, 768),
+        Shape::Tall => (768, 1344),
     }
 }
 
@@ -581,7 +585,7 @@ mod tests {
         assert_eq!(g["1"]["inputs"]["ckpt_name"], "sdxl base.safetensors");
         assert_eq!(g["2"]["inputs"]["text"], "a wooden crate");
         assert_eq!(g["3"]["inputs"]["text"], NEGATIVE);
-        assert_eq!((&g["4"]["inputs"]["width"], &g["4"]["inputs"]["height"]), (&json!(1024), &json!(576)));
+        assert_eq!((&g["4"]["inputs"]["width"], &g["4"]["inputs"]["height"]), (&json!(1344), &json!(768)));
         assert_eq!((&g["5"]["inputs"]["steps"], &g["5"]["inputs"]["sampler_name"]), (&json!(25), &json!("euler")));
         assert!(g["5"]["inputs"]["seed"].is_u64());
         assert_eq!(g["7"]["inputs"]["filename_prefix"], "craft-anything");
@@ -591,7 +595,7 @@ mod tests {
 
     #[test]
     fn the_shapes_have_their_sizes() {
-        assert_eq!((size(Shape::Square), size(Shape::Wide), size(Shape::Tall)), ((1024, 1024), (1024, 576), (576, 1024)));
+        assert_eq!((size(Shape::Square), size(Shape::Wide), size(Shape::Tall)), ((1024, 1024), (1344, 768), (768, 1344)));
     }
 
     #[test]
@@ -615,9 +619,9 @@ mod tests {
         let posted: Value = serde_json::from_str(&seen.lock().unwrap()[0].1).unwrap();
         let g = &posted["prompt"];
         assert_eq!(g["1"]["inputs"]["ckpt_name"], "m.ckpt");
-        assert_eq!(g["2"]["inputs"]["text"], "photo of a {{seed}} crate, 576x1024");
+        assert_eq!(g["2"]["inputs"]["text"], "photo of a {{seed}} crate, 768x1344");
         assert_eq!(g["3"]["inputs"]["text"], NEGATIVE);
-        assert_eq!((&g["4"]["inputs"]["width"], &g["4"]["inputs"]["height"]), (&json!(576), &json!(1024)), "numbers, not strings");
+        assert_eq!((&g["4"]["inputs"]["width"], &g["4"]["inputs"]["height"]), (&json!(768), &json!(1344)), "numbers, not strings");
         assert!(g["5"]["inputs"]["seed"].is_u64());
         assert_eq!(g["5"]["inputs"]["extra"], json!(["a {{seed}} crate", "{{unknown}}"]));
     }
