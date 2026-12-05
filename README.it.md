@@ -93,6 +93,9 @@
 
 <br>
 
+Le [guide in italiano](docs/it/README.md) descrivono le integrazioni con i coding agent,
+le approvazioni, i tool e le licenze.
+
 ## Come funziona
 
 Indica a Craft Anything cosa esaminare, descrivi cosa vuoi e premi Start. Il lavoro si svolge in quattro fasi,
