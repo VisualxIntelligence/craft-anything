@@ -15,7 +15,7 @@ use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::sync::Mutex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
@@ -52,6 +52,9 @@ pub trait ToolHost: Send + Sync {
     fn toolsets(&self) -> Vec<Toolset> {
         Toolset::ALL.to_vec()
     }
+    /// Detach a build workspace's `investigation.cany` from the engine session before a non-build
+    /// chat reads or writes investigation state (#2341).
+    fn detach_workspace_investigation(&self) {}
 }
 
 /// The real host: the engine.
@@ -139,6 +142,10 @@ impl ToolHost for EngineHost {
             }
             Err(e) => format!("(couldn't load: {})", e.message),
         }
+    }
+
+    fn detach_workspace_investigation(&self) {
+        self.0.session().detach_workspace_investigation();
     }
 
     fn clean_room(&self) -> bool {
@@ -284,12 +291,31 @@ pub struct LoopConfig {
     /// there are claimed and added after the results, so the builder reads them at its next step,
     /// as a coding agent's hook hands them over. `None`: notes wait for the turn to end.
     pub notes: Option<std::path::PathBuf>,
+    /// Detach any build workspace `investigation.cany` attached to the engine session before
+    /// reading or writing investigation state in this chat (#2341).
+    pub detach_workspace_investigation: bool,
+    /// Test seam: called on the worker thread once a turn has ended (its `TurnDone` is sent) and
+    /// before the conversation counts that turn as finished, so a test can hold the worker there.
+    #[cfg(test)]
+    pub(crate) after_turn: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for LoopConfig {
     /// Deep, so a conversation started without an explicit mode keeps the old, safe behavior.
     fn default() -> Self {
-        Self { beginner: false, prices: BTreeMap::new(), transcript: None, deep: true, context_tokens: 0, lean_for_local: false, logs: None, notes: None }
+        Self {
+            beginner: false,
+            prices: BTreeMap::new(),
+            transcript: None,
+            deep: true,
+            context_tokens: 0,
+            lean_for_local: false,
+            logs: None,
+            notes: None,
+            detach_workspace_investigation: false,
+            #[cfg(test)]
+            after_turn: None,
+        }
     }
 }
 
@@ -502,6 +528,9 @@ impl AgentLoop {
         self.stop.reset();
         let cancel = CancelToken::default();
         *self.cancel.lock().unwrap_or_else(PoisonError::into_inner) = cancel.clone();
+        if self.cfg.detach_workspace_investigation {
+            self.host.detach_workspace_investigation();
+        }
         if let Some(text) = text {
             self.host.journal("user_message", json!({"text": crate::journal_text(text)}));
         }
@@ -516,6 +545,11 @@ impl AgentLoop {
         loop {
             if self.stop.is_stopped() {
                 self.emit(AgentEvent::Status { text: "Stopped.".into() });
+                break;
+            }
+            if turns >= max_turns && self.cfg.lean_for_local {
+                // A builder still at work isn't failing: the build's checks say what is left (#2251).
+                self.emit(AgentEvent::Status { text: format!("The builder used its {max_turns} steps for this turn. Checking what it has built so far…") });
                 break;
             }
             if turns >= max_turns {
@@ -752,6 +786,7 @@ impl AgentLoop {
         } else {
             text
         };
+        self.emit(AgentEvent::Raw { kind: crate::raw::RawKind::Summary, call_id: None, text: crate::raw::scrub(&text) });
         let before = self.history.len();
         self.history = context::summarised(&self.history, cut, &text);
         self.host.journal("context", json!({"action": "summary", "messages_before": before, "messages_after": self.history.len()}));
@@ -877,6 +912,7 @@ impl AgentLoop {
             }
             self.emit(AgentEvent::ToolStarted { call_id: id.clone(), tool: name.clone(), input: input.clone() });
             let (content, ok, summary, evidence_id) = self.run_one(id, name, input.clone());
+            self.emit(AgentEvent::Raw { kind: crate::raw::RawKind::ToolResult, call_id: Some(id.clone()), text: crate::raw::scrub(&content) });
             self.emit(AgentEvent::ToolFinished { call_id: id.clone(), tool: name.clone(), ok, summary, evidence_id });
             out.push(Block::ToolResult { tool_use_id: id.clone(), content, is_error: !ok });
         }
@@ -1061,7 +1097,18 @@ impl ApiConversation {
                         // its last step, so a panic means it never did): whoever pumps this
                         // conversation (the build's run) waits for it, and Pause can't end that wait.
                         let backend = agent.chain.get(agent.current).map(|s| s.name.clone()).unwrap_or_default();
-                        let _ = etx.send(AgentEvent::TurnDone { backend, input_tokens: 0, output_tokens: 0, cost_usd: None, cost_is_estimate: false });
+                        let _ = etx.send(AgentEvent::TurnDone {
+                            backend,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            tokens_unknown: true,
+                            cost_usd: None,
+                            cost_is_estimate: false,
+                        });
+                    }
+                    #[cfg(test)]
+                    if let Some(hook) = agent.cfg.after_turn.clone() {
+                        hook();
                     }
                     in_flight2.fetch_sub(1, Ordering::SeqCst);
                 }
@@ -1086,7 +1133,14 @@ impl ApiConversation {
                 log: None,
             });
             // The turn that was asked for ends here, or whoever waits for it waits for good.
-            self.queued.push(AgentEvent::TurnDone { backend: String::new(), input_tokens: 0, output_tokens: 0, cost_usd: None, cost_is_estimate: false });
+            self.queued.push(AgentEvent::TurnDone {
+                backend: String::new(),
+                input_tokens: 0,
+                output_tokens: 0,
+                tokens_unknown: true,
+                cost_usd: None,
+                cost_is_estimate: false,
+            });
         }
     }
 }
@@ -1317,6 +1371,9 @@ pub(crate) mod tests {
             if id == "look" && input.get("large").and_then(Value::as_bool) == Some(true) {
                 return Ok(ToolOutput::Value(json!({"content": "n".repeat(8000)})));
             }
+            if id == "look" && input.get("leak").and_then(Value::as_bool) == Some(true) {
+                return Ok(ToolOutput::Value(json!({"a": "y".repeat(300), "note": "password: hunter2"})));
+            }
             Ok(ToolOutput::Value(json!({"ran": id})))
         }
         fn journal(&self, kind: &str, entry: Value) {
@@ -1366,7 +1423,8 @@ pub(crate) mod tests {
             }
         }
         let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
-        let slot = ModelSlot { name: "Fake".into(), model: Box::new(Panics), local: false, effort: None, max_turns: 10, context_tokens: 0 };
+        let slot =
+            ModelSlot { name: "Fake".into(), model: Box::new(Panics), local: false, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
         let mut c = ApiConversation::start(host, vec![slot], LoopConfig::default()).unwrap();
         c.send("Build it");
         let events = drain_until_done(&mut c, |_, _| {});
@@ -1380,6 +1438,13 @@ pub(crate) mod tests {
         c.send("Again");
         let again = drain_until_done(&mut c, |_, _| {});
         assert!(matches!(again.last(), Some(AgentEvent::TurnDone { .. })), "{again:?}");
+        // The worker counts the turn finished just after its `TurnDone`: wait for that, or the
+        // rejected send below could meet the previous turn still counted.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while c.is_busy() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!c.is_busy(), "the second turn's worker epilogue never finished");
         // A conversation whose worker thread has gone: the error and the turn's end, together.
         let (gone, _rx) = std::sync::mpsc::channel::<Option<String>>();
         drop(_rx);
@@ -1391,35 +1456,75 @@ pub(crate) mod tests {
         assert!(!c.is_busy());
     }
 
+    /// A consumer that sees `TurnDone` may send the next turn before the worker has counted the
+    /// first one finished. The conversation stays busy for the second, which must not look idle
+    /// (and be taken as ended) because the first worker's epilogue ran later (#1620 review).
     #[test]
     fn two_back_to_back_turns_stay_busy_across_worker_epilogue() {
         let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release_rx = Mutex::new(release_rx);
         let calls = Mutex::new(0usize);
-        let script = ScriptedModel {
-            reply: Box::new(move |_| {
-                let mut n = calls.lock().unwrap();
-                *n += 1;
-                if *n == 2 {
-                    let _ = entered_tx.send(());
-                    let _ = release_rx.lock().unwrap().recv();
+        // Answers every turn; the second one waits in the model until released.
+        struct Gated {
+            calls: Arc<Mutex<usize>>,
+            entered: Sender<()>,
+            release: Receiver<()>,
+        }
+        impl ChatModel for Gated {
+            fn turn(&mut self, _: &TurnRequest<'_>, _: &mut dyn FnMut(Delta), _: &Stop) -> Result<TurnResult, ToolError> {
+                let n = {
+                    let mut calls = self.calls.lock().unwrap();
+                    *calls += 1;
+                    *calls
+                };
+                if n == 2 {
+                    let _ = self.entered.send(());
+                    let _ = self.release.recv();
                 }
-                Ok(ModelReply { text: "ok".into(), ..ModelReply::default() })
-            }),
-        };
+                turn(vec![Block::Text { text: "ok".into() }], StopReason::EndTurn)
+            }
+            fn model(&self) -> String {
+                "gated".into()
+            }
+        }
+        let script = Gated { calls: Arc::new(calls), entered: entered_tx, release: release_rx };
+        // Holds the first turn's worker between its `TurnDone` and its epilogue, until released.
+        let (at_boundary_tx, at_boundary_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = Mutex::new(go_rx);
+        let held_once = std::sync::atomic::AtomicBool::new(false);
+        let after_turn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if !held_once.swap(true, Ordering::SeqCst) {
+                let _ = at_boundary_tx.send(());
+                let _ = go_rx.lock().unwrap().recv();
+            }
+        });
         let slot =
             ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
-        let mut c = ApiConversation::start(host, vec![slot], LoopConfig::default()).unwrap();
+        let mut c = ApiConversation::start(host, vec![slot], LoopConfig { after_turn: Some(after_turn), ..LoopConfig::default() }).unwrap();
         c.send("first");
         let _ = drain_until_done(&mut c, |_, _| {});
+        at_boundary_rx.recv_timeout(Duration::from_secs(5)).expect("the first worker reached the end of its turn");
+        // The first worker has sent `TurnDone` and not yet counted itself finished: send the second turn now.
         c.send("second");
         assert!(c.is_busy());
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(c.is_busy(), "second turn must remain busy while running");
+        go_tx.send(()).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("the second turn started");
+        // Wait until the first worker's epilogue has run (one turn still counted: the second).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while c.in_flight.load(Ordering::SeqCst) > 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(c.in_flight.load(Ordering::SeqCst), 1, "the first turn's epilogue ran");
+        assert!(c.is_busy(), "the second turn must stay busy after the first worker's epilogue");
         let _ = release_tx.send(());
         let _ = drain_until_done(&mut c, |_, _| {});
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while c.is_busy() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!c.is_busy(), "idle once the second turn has ended");
     }
 
     #[test]
@@ -1487,6 +1592,64 @@ pub(crate) mod tests {
         assert!(matches!(events.last(), Some(AgentEvent::TurnDone { input_tokens: 60, .. })));
         // cost known for the priced model id
         assert!(matches!(events.last(), Some(AgentEvent::TurnDone { cost_usd: Some(_), .. })));
+    }
+
+    /// #547: the raw stream gets each tool's result as the model was given it, in full (not the
+    /// one-line summary the chat shows) and with secrets hidden, before the tool is marked done.
+    #[test]
+    fn a_tool_result_reaches_the_raw_stream_in_full_and_redacted() {
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let turns = VecDeque::from([
+            turn(vec![Block::ToolUse { id: "t1".into(), name: "look".into(), input: json!({"leak": true}) }], StopReason::ToolUse),
+            turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn),
+        ]);
+        let slot = ModelSlot {
+            name: "Fake".into(),
+            model: Box::new(Scripted { turns, seen: Arc::default() }),
+            local: false,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 0,
+            tools: Default::default(),
+        };
+        let mut c = ApiConversation::start(host, vec![slot], LoopConfig { beginner: true, ..LoopConfig::default() }).unwrap();
+        c.send("look");
+        let events = drain_until_done(&mut c, |_, _| {});
+        let raw = events.iter().position(|e| matches!(e, AgentEvent::Raw { kind: crate::raw::RawKind::ToolResult, call_id: Some(id), .. } if id == "t1"));
+        let finished = events.iter().position(|e| matches!(e, AgentEvent::ToolFinished { call_id, .. } if call_id == "t1"));
+        assert!(raw.is_some() && raw < finished, "{events:?}");
+        let text = raw.and_then(|i| events.get(i)).map(|e| match e {
+            AgentEvent::Raw { text, .. } => text.clone(),
+            _ => String::new(),
+        });
+        let text = text.unwrap_or_default();
+        assert!(text.contains(&"y".repeat(300)), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+
+    /// #2251: a builder that uses all its steps ends its turn, so the build goes on to its checks;
+    /// a chat that does the same still says it stopped without an answer.
+    #[test]
+    fn a_builder_out_of_steps_ends_its_turn_and_a_chat_fails() {
+        for builder in [true, false] {
+            let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+            let looks = (0..3).map(|i| turn(vec![Block::ToolUse { id: format!("{i}"), name: "look".into(), input: json!({}) }], StopReason::ToolUse));
+            let script = Scripted { turns: looks.collect(), seen: Arc::default() };
+            let slot = ModelSlot {
+                name: "Fake".into(),
+                model: Box::new(script),
+                local: false,
+                effort: None,
+                max_turns: 2,
+                context_tokens: 0,
+                tools: Default::default(),
+            };
+            let mut c = ApiConversation::start(host, vec![slot], LoopConfig { lean_for_local: builder, ..Default::default() }).unwrap();
+            c.send("Build it");
+            let events = drain_until_done(&mut c, |_, _| {});
+            assert!(matches!(events.last(), Some(AgentEvent::TurnDone { .. })), "{events:?}");
+            assert_eq!(events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), !builder, "{events:?}");
+        }
     }
 
     /// #399: a model that never gets its code to compile kept going for 400 steps and 9.4M tokens.

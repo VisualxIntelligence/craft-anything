@@ -3,7 +3,7 @@
 use super::*;
 
 fn turn_done() -> AgentEvent {
-    AgentEvent::TurnDone { backend: "test".into(), input_tokens: 0, output_tokens: 0, cost_usd: None, cost_is_estimate: false }
+    AgentEvent::TurnDone { backend: "test".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: true, cost_usd: None, cost_is_estimate: false }
 }
 
 fn worker(ws: &Workspace) -> (Worker, Receiver<RunEvent>) {
@@ -25,6 +25,8 @@ fn worker(ws: &Workspace) -> (Worker, Receiver<RunEvent>) {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        taken_in_turn: Vec::new(),
+        long_step: Default::default(),
     };
     (w, rx)
 }
@@ -106,7 +108,9 @@ fn pause_still_ends_a_stuck_turn_while_another_thread_holds_the_engine_session()
     let d = tempfile::tempdir().unwrap();
     let mut ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
     let (mut w, _rx) = worker(&ws);
-    let _held = w.engine.session();
+    // Held through a handle of its own, so the worker can move into the thread while it is held.
+    let engine = w.engine.clone();
+    let _held = engine.session();
     let stop = w.stop.clone();
     let (done, ended) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
