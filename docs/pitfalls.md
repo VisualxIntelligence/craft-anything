@@ -1199,6 +1199,13 @@ the final check failed a finished build; Try again then studied the original aga
 builder the first brief. A run decides what's left from what the project records, not from which
 button started it, and a check that couldn't look says nothing about the build.
 
+**A stall called finished from the last round of checks alone.** Two builder turns changed no
+files on a project whose latest checks all passed, and the run ended Ready. But a check can still
+be owed on the app as it is (`awaiting_check`), and a follow-up the builder changed nothing for is
+still unmet: the round before it says nothing about it. A stall may end Ready only when no check
+is owed and no request is waiting (a request counts as carried out once the app has changed since
+the builder was given it); otherwise it stays the error.
+
 **A stopped tool call broke the next request.** Retaining a stopped assistant reply kept its
 tool calls without matching results. The next model request then carried unpaired calls.
 Every retained call needs a matching result, including an explicit non-execution result.

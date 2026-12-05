@@ -728,9 +728,17 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut ws = Workspace::create(d.path(), "Site", "A website", TargetRef::None).unwrap();
         ws.set_status(Status::Stopped, "Paused.").unwrap();
+        // The build stalled: two builder turns changed no files. Calling it done clears that count,
+        // so a later Try again doesn't start already stalled on it.
+        let stalled = crate::workspace::progress::BuildProgress { unchanged_turns: 2, ..Default::default() };
+        stalled.save(&ws.root).unwrap();
+        assert!(crate::workspace::progress::BuildProgress::load(&ws.root).unwrap().stalled());
         let e = Engine::new(crate::testing::session());
         let r = e.call("project_build_finish", json!({"project": ws.root}), CallOptions::new(Caller::Cli)).unwrap().to_json();
         assert_eq!(r["result"]["status"], "ready", "{r}");
+        let after = crate::workspace::progress::BuildProgress::load(&ws.root).unwrap();
+        assert_eq!(after.unchanged_turns, 0, "calling it done resets the unchanged-turn count");
+        assert!(!after.stalled());
         let ws = Workspace::open(&ws.root).unwrap();
         assert_eq!((ws.manifest.status, ws.manifest.note.as_str()), (Status::Ready, CALLED_DONE));
         let items = feed::load(&ws);
