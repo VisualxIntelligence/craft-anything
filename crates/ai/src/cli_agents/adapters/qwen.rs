@@ -46,6 +46,16 @@ impl AgentAdapter for Qwen {
         }
     }
 
+    /// Qwen's `--approval-mode default` still runs read-only shell commands, and commands matching
+    /// an allow rule the person saved in Qwen itself, without a `session/request_permission`. The
+    /// host never sees those calls, so it cannot refuse them: a project whose Approvals refuse
+    /// commands is not started with Qwen ([`runs_some_commands_unasked`]). A project that asks
+    /// still gets a card for every command Qwen does ask about. Saved allow rules are the person's
+    /// own, in Qwen's settings; nothing here can read or override them (no flag does).
+    fn runs_some_commands_unasked(&self) -> bool {
+        true
+    }
+
     /// Qwen's `--approval-mode default` still allows read-only shell commands and persisted allow
     /// rules without asking the host, so Clean room, deep chat, and questions cannot be held back.
     fn validate_access(&self, access: Access) -> Result<(), ToolError> {
