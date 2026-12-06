@@ -94,7 +94,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         }
         for (filter, name) in FILTERS {
             let mut on = !app.state.raw_hidden.contains(&filter);
-            if ui.checkbox(&mut on, tr(name)).changed() {
+            if ui.checkbox(&mut on, crate::i18n::display(&tr(name)).as_ref()).changed() {
                 if on {
                     app.state.raw_hidden.remove(&filter);
                 } else {
@@ -116,11 +116,11 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         about.push_str(" · ");
         about.push_str(&trf("showing the newest {n}", &[("n", &SHOWN_ENTRIES.to_string())]));
     }
-    ui.label(RichText::new(about).color(t.text_faint).size(theme::CAPTION));
+    crate::i18n::rich_label(ui, &about, |r| r.color(t.text_faint).size(theme::CAPTION));
     ui.add_space(theme::space::XS);
     egui::ScrollArea::vertical().id_salt(("raw", &current)).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
         if shown.is_empty() {
-            ui.label(RichText::new(tr("Nothing here with these filters.")).color(t.text_faint));
+            crate::i18n::rich_label(ui, &tr("Nothing here with these filters."), |r| r.color(t.text_faint));
         }
         for e in shown.iter().skip(skip) {
             entry(ui, &t, e, log.open() == Some(e.seq));
@@ -139,7 +139,7 @@ fn entry(ui: &mut Ui, t: &Tokens, e: &RawEntry, open: bool) {
     };
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{:>8.2}", e.at_ms as f64 / 1000.0)).font(theme::mono(theme::TINY)).color(t.text_faint));
-        ui.label(RichText::new(tr(e.kind.label())).font(theme::medium(theme::CAPTION)).color(colour));
+        crate::i18n::rich_label(ui, &tr(e.kind.label()), |r| r.font(theme::medium(theme::CAPTION)).color(colour));
         if let Some(tool) = &e.tool {
             ui.label(RichText::new(tool).font(theme::mono(theme::TINY)).color(t.text_dim));
         }
@@ -147,19 +147,19 @@ fn entry(ui: &mut Ui, t: &Tokens, e: &RawEntry, open: bool) {
             // In words, not an icon alone, so a screen reader says it too.
             Some(true) => {
                 icons::show(ui, "check", theme::icon::SM, t.success);
-                ui.label(RichText::new(tr("succeeded")).color(t.success).size(theme::TINY));
+                crate::i18n::rich_label(ui, &tr("succeeded"), |r| r.color(t.success).size(theme::TINY));
             }
             Some(false) => {
                 icons::show(ui, "triangle-alert", theme::icon::SM, t.danger);
-                ui.label(RichText::new(tr("failed")).color(t.danger).size(theme::TINY));
+                crate::i18n::rich_label(ui, &tr("failed"), |r| r.color(t.danger).size(theme::TINY));
             }
             None => {}
         }
         if open {
-            ui.label(RichText::new(tr("streaming")).color(t.text_faint).size(theme::TINY));
+            crate::i18n::rich_label(ui, &tr("streaming"), |r| r.color(t.text_faint).size(theme::TINY));
         }
         if e.cut {
-            ui.label(RichText::new(tr("cut to fit")).color(t.text_faint).size(theme::TINY));
+            crate::i18n::rich_label(ui, &tr("cut to fit"), |r| r.color(t.text_faint).size(theme::TINY));
         }
         if icons::button(ui, "copy", theme::ControlSize::Small, false, "Copy this entry").clicked() {
             ui.ctx().copy_text(e.text.clone());
@@ -170,7 +170,7 @@ fn entry(ui: &mut Ui, t: &Tokens, e: &RawEntry, open: bool) {
         ui.add(egui::Label::new(RichText::new(text).font(theme::mono(theme::TINY)).color(t.text_dim)).wrap());
     }
     if more {
-        ui.label(RichText::new(tr("Longer than shown here: Copy takes all of it.")).color(t.text_faint).size(theme::TINY));
+        crate::i18n::rich_label(ui, &tr("Longer than shown here: Copy takes all of it."), |r| r.color(t.text_faint).size(theme::TINY));
     }
     ui.add_space(theme::space::XS);
 }
