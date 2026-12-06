@@ -681,6 +681,9 @@ pub struct CraftApp {
     /// Distinguish repeated error occurrences without changing the persisted toast representation.
     pub(crate) toast_error_revision: u64,
     settings_dirty: bool,
+    /// Baseline snapshot `self.settings` was last synced or flushed against, so diffing finds only
+    /// fields the UI actually edited and never treats a concurrent external reload as a UI edit.
+    settings_base: Settings,
     /// Last `Session::settings_rev` observed in `refresh_view`,
     /// so external reloads sync into `self.settings` without overwriting direct demo/test edits.
     seen_settings_rev: u64,
@@ -742,6 +745,7 @@ impl CraftApp {
             (session.settings.clone(), session.cargo(), session.settings_rev())
         };
         i18n::set_language(&settings.language);
+        let settings_base = settings.clone();
         let mut app = CraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             updates: Default::default(),
@@ -833,6 +837,7 @@ impl CraftApp {
             text_was_focused: false,
             toast_error_revision: 0,
             settings_dirty: false,
+            settings_base,
             seen_settings_rev,
             save_due: None,
             saving: None,
@@ -1031,24 +1036,48 @@ impl CraftApp {
         }
     }
 
+    /// Adopt settings from the session into `self.settings` and `self.settings_base`, updating any
+    /// UI state that depends on them.
+    fn adopt_settings(&mut self, next: Settings) {
+        if next.engines.ghidra != self.settings.engines.ghidra {
+            self.ghidra.status = None;
+        }
+        if next.language != self.settings.language {
+            i18n::set_language(&next.language);
+        }
+        self.settings_base = next.clone();
+        self.settings = next;
+        self.runs.set_limit(self.settings.build.parallel);
+    }
+
+    /// Record edited UI fields as pending edits in `session`, apply them immediately, and sync
+    /// `self.settings` / `self.settings_base` to the merged session settings.
+    fn push_ui_settings(&mut self, s: &mut craft_anything_engine::Session) {
+        if !self.settings_dirty {
+            return;
+        }
+        // A Ghidra setting changed (its folder, its Java): look for it again.
+        if s.settings.engines.ghidra != self.settings.engines.ghidra {
+            self.ghidra.status = None;
+        }
+        s.record_ui_edits(&self.settings_base, &self.settings);
+        self.adopt_settings(s.settings.clone());
+        self.seen_settings_rev = s.settings_rev();
+        self.settings_dirty = false;
+    }
+
     /// Changed settings go into the session at once, and to disk a moment after the last change.
     fn flush_settings(&mut self, ctx: &egui::Context) {
         const QUIET: Duration = Duration::from_millis(600);
-        if self.settings_dirty
-            && let Some(mut s) = self.engine.try_session()
-        {
-            // A Ghidra setting changed (its folder, its Java): look for it again.
-            if s.settings.engines.ghidra != self.settings.engines.ghidra {
-                self.ghidra.status = None;
-            }
-            // The `ai` table belongs to the ai crate (it edits it in the session); keep its copy.
-            self.settings.ai = s.settings.ai.clone();
-            s.settings = self.settings.clone();
-            drop(s);
-            self.settings_dirty = false;
-            self.view_dirty = true;
-            if self.persist {
-                self.save_due = Some(Instant::now() + QUIET);
+        if self.settings_dirty {
+            let engine = self.engine.clone();
+            if let Some(mut s) = engine.try_session() {
+                self.push_ui_settings(&mut s);
+                drop(s);
+                self.view_dirty = true;
+                if self.persist {
+                    self.save_due = Some(Instant::now() + QUIET);
+                }
             }
         }
         let Some(due) = self.save_due.filter(|_| self.saving.is_none()) else { return };
@@ -1059,14 +1088,14 @@ impl CraftApp {
         }
         self.save_due = None;
         let engine = self.engine.clone();
-        // What's in the session when it runs, so the newest settings are the ones written.
+        // Re-read disk on the worker and overlay only the pending UI edits so concurrent external
+        // writes to other fields are preserved.
         self.saving = Some(self.jobs.spawn("Save settings", false, move |_| {
             // Keep the guard through the write so a model-selection save cannot be overtaken
             // by an older settings snapshot. This runs on the worker, never the UI thread.
             let mut session = engine.session();
             session.label("Save settings");
-            session.settings.save().map_err(|e| settings_ui::settings_not_saved(&e))?;
-            session.refresh_settings_stamp();
+            session.save_pending_ui_settings().map_err(|e| settings_ui::settings_not_saved(&e))?;
             Ok(Done::Nothing)
         }));
     }
@@ -1110,20 +1139,14 @@ impl CraftApp {
             return;
         }
         let Some(mut s) = self.engine.try_session() else { return };
+        let mut adopted_settings = None;
         if !self.settings_dirty && self.save_due.is_none() && self.saving.is_none() {
             s.reload_settings_if_changed();
             let rev = s.settings_rev();
             if rev != self.seen_settings_rev {
                 self.seen_settings_rev = rev;
                 if s.settings != self.settings {
-                    if s.settings.engines.ghidra != self.settings.engines.ghidra {
-                        self.ghidra.status = None;
-                    }
-                    if s.settings.language != self.settings.language {
-                        i18n::set_language(&s.settings.language);
-                    }
-                    self.settings = s.settings.clone();
-                    self.runs.set_limit(self.settings.build.parallel);
+                    adopted_settings = Some(s.settings.clone());
                 }
             }
         }
@@ -1155,6 +1178,9 @@ impl CraftApp {
             project_allows: s.project.as_ref().map(|p| p.meta.allowed_tools.clone()).unwrap_or_default(),
         };
         drop(s);
+        if let Some(next) = adopted_settings {
+            self.adopt_settings(next);
+        }
         self.view = view;
         self.view_project_root = project_root;
         self.view_dirty = false;
@@ -1351,6 +1377,7 @@ impl CraftApp {
             ("plugins_add" | "plugins_remove", Ok(_)) => {
                 if let Some(s) = self.engine.try_session() {
                     self.settings.plugins = s.settings.plugins.clone();
+                    self.settings_base.plugins = s.settings.plugins.clone();
                 }
                 // Only the form that was added: one edited meanwhile keeps the new entry.
                 if tool == "plugins_add" && self.state.plugin_form.params().as_ref() == Some(params) {
@@ -2021,6 +2048,7 @@ impl CraftApp {
         }
         if self.saving == Some(job) {
             self.saving = None;
+            self.view_dirty = true;
         }
         if self.creating == Some(job) {
             self.creating = None;
@@ -2860,29 +2888,33 @@ impl eframe::App for CraftApp {
         craft_anything_engine::tools::deep::stop_analyses(std::time::Duration::from_secs(12));
         // A change not written yet (or one being written as the window closed) is written now.
         if self.persist && (self.settings_dirty || self.save_due.is_some() || self.saving.is_some()) {
-            let saved = if let Some(mut session) = self.engine.try_session() {
-                session.label("Save settings on exit");
-                // AI changes belong to the session; keep the app's other pending edits.
-                self.settings.ai = session.settings.ai.clone();
-                session.settings = self.settings.clone();
-                if session.settings.save().is_ok() {
-                    session.refresh_settings_stamp();
-                    true
-                } else {
-                    false
+            let engine = self.engine.clone();
+            match engine.try_session() {
+                Some(mut session) => {
+                    session.label("Save settings on exit");
+                    self.push_ui_settings(&mut session);
+                    let path = session.settings_path();
+                    match session.save_pending_ui_settings() {
+                        Ok(()) => {
+                            self.adopt_settings(session.settings.clone());
+                            self.seen_settings_rev = session.settings_rev();
+                            // This full save supersedes any deferred edits left by a failed recovery.
+                            if let Err(e) = Settings::discard_pending(&path) {
+                                log::error!("Couldn't discard superseded settings on exit: {}", e.message);
+                            }
+                        }
+                        Err(e) => {
+                            log::error!("Couldn't save settings on exit: {}", e.message);
+                        }
+                    }
                 }
-            } else {
-                false
-            };
-            if saved {
-                // This full save supersedes any deferred edits left by a failed recovery.
-                if let Err(e) = Settings::discard_pending(&Settings::path()) {
-                    log::error!("Couldn't discard superseded settings on exit: {}", e.message);
+                None => {
+                    if let Err(e) = self.settings.defer_save_to(&Settings::path()) {
+                        // A tool can hold the session for hours. Keep edits separately for startup recovery;
+                        // never race its eventual save by merging a disk snapshot into config.toml here.
+                        log::error!("Couldn't keep pending settings on exit: {}", e.message);
+                    }
                 }
-            } else if let Err(e) = self.settings.defer_save_to(&Settings::path()) {
-                // A tool can hold the session for hours. Keep edits separately for startup recovery;
-                // never race its eventual save by merging a disk snapshot into config.toml here.
-                log::error!("Couldn't keep pending settings on exit: {}", e.message);
             }
         }
     }

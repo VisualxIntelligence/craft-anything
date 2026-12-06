@@ -1270,6 +1270,68 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), broken, "the file is neither overwritten nor moved aside");
     }
 
+    /// #2756: pending UI edits that clear optional fields survive external changes to sibling
+    /// fields and engine reloads, while a newer-version `config.toml` on disk is never overwritten.
+    #[test]
+    fn pending_ui_edit_clears_optional_field_and_preserves_newer_version_file() {
+        use std::path::PathBuf;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::isolated(dir.path());
+        s.settings.engines.only_configured = true;
+        s.settings.ui_scale = Some(1.5);
+        s.settings.engines.tools.adb = Some(PathBuf::from("/nowhere/old-adb"));
+        s.settings.engines.tools.chromium = Some(PathBuf::from("/nowhere/old-chromium"));
+        s.settings.save_to(&s.settings_path()).unwrap();
+        s.refresh_settings_stamp();
+        let path = s.settings_path();
+        let app = Engine::shared(s, Vec::new());
+        let run = app.for_a_run(|| Session::isolated(dir.path()));
+
+        // UI clears `ui_scale` and `engines.tools.adb` back to `None`.
+        let base = app.session().settings.clone();
+        let mut edited = base.clone();
+        edited.ui_scale = None;
+        edited.engines.tools.adb = None;
+        app.session().record_ui_edits(&base, &edited);
+
+        // External process changes sibling field `engines.tools.chromium` on disk.
+        let mut mcp_session = Session::isolated(dir.path());
+        mcp_session.settings = Settings::load_from(&path);
+        mcp_session.refresh_settings_stamp();
+        Engine::new(mcp_session)
+            .call("settings_set", serde_json::json!({"key": "engines.tools.chromium", "value": "/nowhere/new-chromium"}), CallOptions::new(Caller::Mcp))
+            .unwrap();
+
+        // Engine sync reloads disk without restoring the cleared optional fields.
+        run.reload_settings_if_changed();
+        {
+            let app_s = app.session();
+            assert_eq!(app_s.settings.ui_scale, None);
+            assert_eq!(app_s.settings.engines.tools.adb, None);
+            assert_eq!(app_s.settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/new-chromium")));
+            assert!(app_s.settings.engines.only_configured);
+        }
+
+        // Saving merges the cleared fields onto disk and keeps the external sibling field.
+        app.session().save_pending_ui_settings().unwrap();
+        let on_disk = Settings::load_from(&path);
+        assert_eq!(on_disk.ui_scale, None);
+        assert_eq!(on_disk.engines.tools.adb, None);
+        assert_eq!(on_disk.engines.tools.chromium, Some(PathBuf::from("/nowhere/new-chromium")));
+
+        // A newer-version config.toml written externally must not be overwritten by a pending edit.
+        let base2 = app.session().settings.clone();
+        let mut edited2 = base2.clone();
+        edited2.language = "fr".into();
+        app.session().record_ui_edits(&base2, &edited2);
+        let newer = "version = 99\nlanguage = \"ja\"\nfuture_flag = true\n";
+        std::fs::write(&path, newer).unwrap();
+        let err = app.session().save_pending_ui_settings().unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadSettings);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+    }
+
     #[test]
     fn every_engine_a_tool_needs_is_in_the_engine_table() {
         let e = Engine::new(crate::testing::session());

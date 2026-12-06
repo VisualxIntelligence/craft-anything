@@ -349,6 +349,162 @@ fn settings_v2_to_v3(_: &mut toml::Table) -> Result<(), String> {
 /// `(modified time, byte length)` of a `config.toml` file, for detecting external changes cheaply.
 pub type SettingsStamp = (std::time::SystemTime, u64);
 
+/// Unsaved UI edits recorded as field paths in the serialized `Settings` TOML tree.
+/// `Some(value)` sets the field; `None` clears an optional field (omitted in TOML).
+/// `version` and `ai` are excluded: `version` belongs to the file format, and `ai` is owned by the
+/// AI crate and saved directly through the session.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PendingUiEdits {
+    fields: std::collections::BTreeMap<Vec<String>, Option<toml::Value>>,
+}
+
+impl PendingUiEdits {
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.fields.clear();
+    }
+
+    /// Record fields that differ between `base` and `edited` (ignoring `version` and `ai`),
+    /// overwriting any earlier pending edit for the same field path.
+    pub fn record_diff(&mut self, base: &Settings, edited: &Settings) -> Result<(), ToolError> {
+        let toml::Value::Table(base_table) = toml::Value::try_from(base).map_err(|e| ToolError::new(ErrorCode::BadSettings, e.to_string()))? else {
+            return Err(ToolError::new(ErrorCode::BadSettings, "Settings did not serialize as a table."));
+        };
+        let toml::Value::Table(edited_table) = toml::Value::try_from(edited).map_err(|e| ToolError::new(ErrorCode::BadSettings, e.to_string()))? else {
+            return Err(ToolError::new(ErrorCode::BadSettings, "Settings did not serialize as a table."));
+        };
+        let mut prefix = Vec::new();
+        diff_settings_tables(&mut prefix, &base_table, &edited_table, &mut self.fields);
+        Ok(())
+    }
+
+    /// Apply these pending UI edits on top of `target`, keeping every untouched field (and
+    /// runtime-only flags) from `target`. When both `target` and these pending edits changed the
+    /// same field, the user's pending UI edit wins.
+    pub fn apply_to(&self, target: &Settings) -> Result<Settings, ToolError> {
+        if self.fields.is_empty() {
+            return Ok(target.clone());
+        }
+        let toml::Value::Table(mut table) = toml::Value::try_from(target).map_err(|e| ToolError::new(ErrorCode::BadSettings, e.to_string()))? else {
+            return Err(ToolError::new(ErrorCode::BadSettings, "Settings did not serialize as a table."));
+        };
+        for (path, value) in &self.fields {
+            apply_settings_field(&mut table, path, value.as_ref());
+        }
+        let mut merged: Settings = table.try_into().map_err(|e: toml::de::Error| ToolError::new(ErrorCode::BadSettings, e.to_string()))?;
+        merged.engines.only_configured = target.engines.only_configured;
+        merged.not_loaded.clone_from(&target.not_loaded);
+        Ok(merged)
+    }
+}
+
+fn insert_pending_field(out: &mut std::collections::BTreeMap<Vec<String>, Option<toml::Value>>, path: Vec<String>, value: Option<toml::Value>) {
+    out.retain(|k, _| !(k.len() > path.len() && k.starts_with(&path)));
+    out.insert(path, value);
+}
+
+fn diff_settings_tables(
+    prefix: &mut Vec<String>,
+    base: &toml::Table,
+    edited: &toml::Table,
+    out: &mut std::collections::BTreeMap<Vec<String>, Option<toml::Value>>,
+) {
+    for (key, edited_val) in edited {
+        if prefix.is_empty() && matches!(key.as_str(), "version" | "ai") {
+            continue;
+        }
+        prefix.push(key.clone());
+        match (base.get(key), edited_val) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(e)) => {
+                diff_settings_tables(prefix, b, e, out);
+            }
+            (Some(b), e) if b == e => {}
+            (_, e) => insert_pending_field(out, prefix.clone(), Some(e.clone())),
+        }
+        prefix.pop();
+    }
+    for key in base.keys() {
+        if prefix.is_empty() && matches!(key.as_str(), "version" | "ai") {
+            continue;
+        }
+        if !edited.contains_key(key) {
+            prefix.push(key.clone());
+            insert_pending_field(out, prefix.clone(), None);
+            prefix.pop();
+        }
+    }
+}
+
+fn apply_settings_field(root: &mut toml::Table, path: &[String], value: Option<&toml::Value>) {
+    let Some((last, parents)) = path.split_last() else { return };
+    let mut cur = root;
+    for seg in parents {
+        if !cur.get(seg).is_some_and(toml::Value::is_table) {
+            if value.is_none() {
+                return;
+            }
+            cur.insert(seg.clone(), toml::Value::Table(toml::Table::new()));
+        }
+        let Some(toml::Value::Table(next)) = cur.get_mut(seg) else { return };
+        cur = next;
+    }
+    match value {
+        Some(v) => {
+            cur.insert(last.clone(), v.clone());
+        }
+        None => {
+            cur.remove(last);
+        }
+    }
+}
+
+/// Strictly read `path` before merging and saving pending UI edits: a missing regular file falls
+/// back to `fallback`, while a broken symlink, unreadable file, invalid UTF-8, malformed TOML, or
+/// newer-version file returns an error so the file on disk is never overwritten.
+pub(crate) fn read_for_merge_save(path: &Path, fallback: &Settings) -> Result<Settings, ToolError> {
+    if let Some(why) = &fallback.not_loaded {
+        return Err(ToolError::new(ErrorCode::BadSettings, format!("Settings weren't saved: {why}, so these are defaults standing in for it."))
+            .with_remediation("Nothing was written. Make that file readable or move it aside, then start Craft Anything again."));
+    }
+    if fallback.version > SETTINGS_VERSION {
+        return Err(ToolError::new(
+            ErrorCode::BadSettings,
+            format!("{} was written by a newer Craft Anything (version {}), so this one doesn't change it.", path.display(), fallback.version),
+        )
+        .with_remediation("Update Craft Anything to change settings, or move config.toml aside to start fresh. Nothing was written."));
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match link_without_target(path) {
+            None => return Ok(fallback.clone()),
+            Some(why) => {
+                return Err(ToolError::new(ErrorCode::BadSettings, format!("Settings weren't saved: {why}."))
+                    .with_remediation("Nothing was written. Restore that link's target or move the link aside."));
+            }
+        },
+        Err(e) => return Err(ToolError::io(path.display(), e)),
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|e| {
+        ToolError::new(ErrorCode::BadSettings, format!("{} isn't UTF-8 text: {e}", path.display()))
+            .with_remediation("Nothing was written. Fix config.toml or move it aside before saving settings.")
+    })?;
+    let disk = read_settings(text).map_err(|e| {
+        ToolError::new(ErrorCode::BadSettings, format!("{} couldn't be read: {e}", path.display()))
+            .with_remediation("Nothing was written. Fix config.toml or move it aside before saving settings.")
+    })?;
+    if disk.version > SETTINGS_VERSION {
+        return Err(ToolError::new(
+            ErrorCode::BadSettings,
+            format!("{} was written by a newer Craft Anything (version {}), so this one doesn't change it.", path.display(), disk.version),
+        )
+        .with_remediation("Update Craft Anything to change settings, or move config.toml aside to start fresh. Nothing was written."));
+    }
+    Ok(disk)
+}
+
 /// Read `(modified time, byte length)` of `path`; `None` when missing, not a regular file, or unreadable.
 pub fn file_stamp(path: &Path) -> Option<SettingsStamp> {
     let meta = std::fs::metadata(path).ok()?;

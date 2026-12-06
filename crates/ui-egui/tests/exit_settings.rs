@@ -147,3 +147,247 @@ fn external_settings_change_is_not_clobbered_by_later_ui_save() {
     assert_eq!(saved.language, "fr");
     assert_eq!(saved.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/new-chromium-browser")));
 }
+
+fn wait_for_debounced_save(app: &mut CraftApp, ctx: &eframe::egui::Context) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        app.tick(ctx);
+        if let Some(outcome) = app.jobs.list.iter().rev().find(|j| j.title == "Save settings").and_then(|j| j.outcome.clone()) {
+            return outcome;
+        }
+        assert!(std::time::Instant::now() < deadline, "debounced save did not finish within 5s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn external_mcp_set(dir: &std::path::Path, key: &str, value: serde_json::Value) {
+    use craft_anything_engine::{CallOptions, Caller};
+    let mut mcp_session = Session::isolated(dir);
+    mcp_session.settings = Settings::load_from(&mcp_session.settings_path());
+    mcp_session.refresh_settings_stamp();
+    Engine::new(mcp_session).call("settings_set", serde_json::json!({"key": key, "value": value}), CallOptions::new(Caller::Mcp)).unwrap();
+}
+
+/// #2756: a pending UI edit of field A must survive an external change to field B on disk and an
+/// engine `sync_settings` reload during the debounce window, so both edits reach disk and stay in
+/// the session and UI.
+#[test]
+fn pending_ui_edit_survives_engine_reload_and_debounced_save() {
+    const CHILD: &str = "CRAFT_ANYTHING_PENDING_UI_DEBOUNCED_TEST";
+    let Some(dir) = std::env::var_os(CHILD) else {
+        let dir = tempfile::tempdir().unwrap();
+        Process::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pending_ui_edit_survives_engine_reload_and_debounced_save", "--nocapture"])
+            .env(CHILD, dir.path())
+            .env("CRAFT_ANYTHING_CONFIG_DIR", dir.path())
+            .timeout(Duration::from_secs(30))
+            .run_checked()
+            .unwrap();
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    assert_eq!(Settings::path(), dir.join("config.toml"));
+    let mut s = Session::isolated(&dir);
+    s.settings.engines.only_configured = true;
+    s.settings.engines.tools.chromium = Some("/nowhere/old-chromium".into());
+    s.settings.save_to(&s.settings_path()).unwrap();
+    s.refresh_settings_stamp();
+    let engine = Engine::shared(s, Vec::new());
+    let hub = Arc::new(AiHub::with_stores(engine.clone(), Settings::path(), KeyStore::file_only(dir.join("keys.toml"))));
+    let mut app = CraftApp::new(engine.clone(), hub);
+    app.headless = true;
+    let ctx = eframe::egui::Context::default();
+
+    // User edits language in Settings; flush_settings copies it to session and starts the 600ms debounce.
+    app.settings.language = "fr".into();
+    app.settings_changed();
+    app.tick(&ctx);
+
+    // Within the debounce window, an external MCP process changes chromium on disk.
+    external_mcp_set(&dir, "engines.tools.chromium", serde_json::json!("/nowhere/new-chromium-browser"));
+
+    // A per-run engine triggers Engine::sync_settings before the debounced save runs.
+    let run = engine.for_a_run(|| Session::isolated(&dir));
+    run.reload_settings_if_changed();
+    assert_eq!(engine.session().settings.language, "fr", "engine reload must keep pending UI edit");
+    assert_eq!(engine.session().settings.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/new-chromium-browser")));
+    assert_eq!(run.session().settings.language, "fr");
+    assert_eq!(run.session().settings.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/new-chromium-browser")));
+
+    // Let the debounced save finish and let refresh_view adopt the merged settings.
+    wait_for_debounced_save(&mut app, &ctx).unwrap();
+    app.mark_dirty();
+    app.tick(&ctx);
+
+    let saved = Settings::load();
+    assert_eq!(saved.language, "fr", "disk must keep the pending UI edit");
+    assert_eq!(saved.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/new-chromium-browser")), "disk must keep the external edit");
+    let app_session = engine.session();
+    assert_eq!(app_session.settings.language, "fr");
+    assert_eq!(app_session.settings.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/new-chromium-browser")));
+    assert_eq!(app.settings.language, "fr");
+    assert_eq!(app.settings.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/new-chromium-browser")));
+}
+
+/// #2756: the exit save path preserves both pending UI edits (flushed and dirty) and an external
+/// change on disk, even when an engine reload landed before exit.
+#[test]
+fn pending_ui_edit_survives_engine_reload_and_exit_save() {
+    const CHILD: &str = "CRAFT_ANYTHING_PENDING_UI_EXIT_TEST";
+    let Some(dir) = std::env::var_os(CHILD) else {
+        let dir = tempfile::tempdir().unwrap();
+        Process::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pending_ui_edit_survives_engine_reload_and_exit_save", "--nocapture"])
+            .env(CHILD, dir.path())
+            .env("CRAFT_ANYTHING_CONFIG_DIR", dir.path())
+            .timeout(Duration::from_secs(30))
+            .run_checked()
+            .unwrap();
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    assert_eq!(Settings::path(), dir.join("config.toml"));
+    let mut s = Session::isolated(&dir);
+    s.settings.engines.only_configured = true;
+    s.settings.engines.tools.chromium = Some("/nowhere/old-chromium".into());
+    s.settings.save_to(&s.settings_path()).unwrap();
+    s.refresh_settings_stamp();
+    let engine = Engine::shared(s, Vec::new());
+    let hub = Arc::new(AiHub::with_stores(engine.clone(), Settings::path(), KeyStore::file_only(dir.join("keys.toml"))));
+    let mut app = CraftApp::new(engine.clone(), hub);
+    app.headless = true;
+    let ctx = eframe::egui::Context::default();
+
+    app.settings.language = "fr".into();
+    app.settings_changed();
+    app.tick(&ctx);
+
+    external_mcp_set(&dir, "engines.tools.chromium", serde_json::json!("/nowhere/new-chromium-browser"));
+
+    let run = engine.for_a_run(|| Session::isolated(&dir));
+    run.reload_settings_if_changed();
+    assert_eq!(engine.session().settings.language, "fr");
+    assert_eq!(engine.session().settings.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/new-chromium-browser")));
+
+    // A second UI edit made right before closing (still dirty, not yet flushed by tick) also survives.
+    app.settings.theme = "studio".into();
+    app.settings_changed();
+    app.on_exit();
+
+    let saved = Settings::load();
+    assert_eq!(saved.language, "fr");
+    assert_eq!(saved.theme, "studio");
+    assert_eq!(saved.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/new-chromium-browser")));
+    let app_session = engine.session();
+    assert_eq!(app_session.settings.language, "fr");
+    assert_eq!(app_session.settings.theme, "studio");
+    assert_eq!(app_session.settings.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/new-chromium-browser")));
+    assert_eq!(app.settings.language, "fr");
+    assert_eq!(app.settings.theme, "studio");
+    assert_eq!(app.settings.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/new-chromium-browser")));
+}
+
+/// #2756: a pending UI edit never overwrites a malformed `config.toml` on disk, on either the
+/// debounced save or the exit save path.
+#[test]
+fn pending_ui_edit_does_not_overwrite_malformed_config_toml() {
+    const CHILD: &str = "CRAFT_ANYTHING_PENDING_UI_MALFORMED_TEST";
+    let Some(dir) = std::env::var_os(CHILD) else {
+        let dir = tempfile::tempdir().unwrap();
+        Process::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pending_ui_edit_does_not_overwrite_malformed_config_toml", "--nocapture"])
+            .env(CHILD, dir.path())
+            .env("CRAFT_ANYTHING_CONFIG_DIR", dir.path())
+            .timeout(Duration::from_secs(30))
+            .run_checked()
+            .unwrap();
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let path = Settings::path();
+    assert_eq!(path, dir.join("config.toml"));
+    let mut s = Session::isolated(&dir);
+    s.settings.engines.only_configured = true;
+    s.settings.save_to(&path).unwrap();
+    s.refresh_settings_stamp();
+    let engine = Engine::shared(s, Vec::new());
+    let hub = Arc::new(AiHub::with_stores(engine.clone(), path.clone(), KeyStore::file_only(dir.join("keys.toml"))));
+    let mut app = CraftApp::new(engine.clone(), hub);
+    app.headless = true;
+    let ctx = eframe::egui::Context::default();
+
+    app.settings.language = "fr".into();
+    app.settings_changed();
+    app.tick(&ctx);
+
+    let broken = b"not valid toml = = = [broken";
+    std::fs::write(&path, broken).unwrap();
+    engine.reload_settings_if_changed();
+    assert_eq!(engine.session().settings.language, "fr");
+
+    // Debounced save refuses to overwrite the malformed file.
+    assert!(wait_for_debounced_save(&mut app, &ctx).is_err(), "saving over malformed config.toml must fail");
+    assert_eq!(std::fs::read(&path).unwrap(), broken);
+    assert!(!path.with_extension("pending.toml").exists());
+
+    // Exit save also refuses to overwrite the malformed file or leave a sidecar over it.
+    app.settings.theme = "studio".into();
+    app.settings_changed();
+    app.on_exit();
+    assert_eq!(std::fs::read(&path).unwrap(), broken);
+    assert!(!path.with_extension("pending.toml").exists());
+}
+
+/// #2756: when the UI has a pending edit to field A and an external writer also changes field A on
+/// disk before the save lands, the user's pending UI edit wins on reload and on save.
+#[test]
+fn pending_ui_edit_wins_over_external_change_to_same_field() {
+    const CHILD: &str = "CRAFT_ANYTHING_PENDING_UI_SAME_FIELD_TEST";
+    let Some(dir) = std::env::var_os(CHILD) else {
+        let dir = tempfile::tempdir().unwrap();
+        Process::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pending_ui_edit_wins_over_external_change_to_same_field", "--nocapture"])
+            .env(CHILD, dir.path())
+            .env("CRAFT_ANYTHING_CONFIG_DIR", dir.path())
+            .timeout(Duration::from_secs(30))
+            .run_checked()
+            .unwrap();
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    assert_eq!(Settings::path(), dir.join("config.toml"));
+    let mut s = Session::isolated(&dir);
+    s.settings.engines.only_configured = true;
+    s.settings.language = "en".into();
+    s.settings.save_to(&s.settings_path()).unwrap();
+    s.refresh_settings_stamp();
+    let engine = Engine::shared(s, Vec::new());
+    let hub = Arc::new(AiHub::with_stores(engine.clone(), Settings::path(), KeyStore::file_only(dir.join("keys.toml"))));
+    let mut app = CraftApp::new(engine.clone(), hub);
+    app.headless = true;
+    let ctx = eframe::egui::Context::default();
+
+    app.settings.language = "fr".into();
+    app.settings_changed();
+    app.tick(&ctx);
+
+    // External process edits the exact same field (`language`) and an unrelated field (`chromium`).
+    external_mcp_set(&dir, "language", serde_json::json!("de"));
+    external_mcp_set(&dir, "engines.tools.chromium", serde_json::json!("/nowhere/new-chromium-browser"));
+
+    let run = engine.for_a_run(|| Session::isolated(&dir));
+    run.reload_settings_if_changed();
+    assert_eq!(engine.session().settings.language, "fr", "user's pending UI edit wins over external change to same field");
+    assert_eq!(run.session().settings.language, "fr");
+    assert_eq!(engine.session().settings.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/new-chromium-browser")));
+
+    wait_for_debounced_save(&mut app, &ctx).unwrap();
+    app.mark_dirty();
+    app.tick(&ctx);
+
+    let saved = Settings::load();
+    assert_eq!(saved.language, "fr", "user's pending UI edit wins on disk");
+    assert_eq!(saved.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/new-chromium-browser")));
+    assert_eq!(engine.session().settings.language, "fr");
+    assert_eq!(app.settings.language, "fr");
+}

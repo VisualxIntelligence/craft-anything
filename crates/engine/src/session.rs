@@ -121,6 +121,10 @@ pub struct Session {
     /// (`followed_app_settings_rev` is `None`), used for strict disk reconciliation when the app
     /// later becomes free. Cleared as soon as the run syncs with or pushes to the app.
     unsynced_app_base: Option<Settings>,
+    /// UI settings edits pushed into this session but not yet written to disk. Re-applied on top
+    /// of external reloads so an engine reload during the UI's debounce window never reverts an
+    /// unsaved user edit, and applied on top of a fresh disk read when saving.
+    pending_ui_edits: crate::settings::PendingUiEdits,
 }
 
 impl Session {
@@ -252,12 +256,65 @@ impl Session {
         settings
     }
 
-    /// Replace `self.settings` and `self.settings_stamp`, preserving runtime-only flags and
-    /// dropping any cached browser if `chromium` changed. Bumps `settings_rev` only when settings
-    /// actually changed, so re-reading our own save after [`Session::refresh_settings_stamp`]
-    /// caches the file stamp without invalidating child runs' tracked revisions.
+    /// Re-apply any unsaved UI edits on top of `settings`, so reloads never drop pending edits
+    /// (the user's pending UI edit wins if both sides touched the same field).
+    fn with_pending_ui_edits(&self, settings: Settings) -> Settings {
+        if self.pending_ui_edits.is_empty() {
+            return settings;
+        }
+        match self.pending_ui_edits.apply_to(&settings) {
+            Ok(merged) => merged,
+            Err(e) => {
+                log::warn!("couldn't re-apply pending UI settings edits: {}", e.message);
+                settings
+            }
+        }
+    }
+
+    /// Record the fields edited in the UI (`base` -> `edited`, excluding `version` and `ai`) as
+    /// pending edits and apply them onto `self.settings` immediately.
+    pub fn record_ui_edits(&mut self, base: &Settings, edited: &Settings) {
+        if let Err(e) = self.pending_ui_edits.record_diff(base, edited) {
+            log::warn!("couldn't diff pending UI settings edits: {}", e.message);
+            return;
+        }
+        let next = self.with_pending_ui_edits(self.settings.clone());
+        if next != self.settings {
+            self.drop_site_browser_if_chromium_changed(&next);
+            self.settings = next;
+            self.settings_rev = self.settings_rev.wrapping_add(1);
+        }
+    }
+
+    /// Save pending UI edits by re-reading the latest `config.toml` from disk, applying only the
+    /// pending UI-edited fields on top (so external changes to other fields survive, and the user's
+    /// pending UI edit wins when both sides changed the same field), writing the merged result, and
+    /// clearing the pending record. A malformed, unreadable, or newer-version file is never
+    /// overwritten.
+    pub fn save_pending_ui_settings(&mut self) -> Result<(), ToolError> {
+        if self.pending_ui_edits.is_empty() {
+            return Ok(());
+        }
+        let path = self.settings_path();
+        let disk = crate::settings::read_for_merge_save(&path, &self.settings)?;
+        let disk = self.with_runtime_flags(disk);
+        let merged = self.pending_ui_edits.apply_to(&disk)?;
+        merged.save_to(&path)?;
+        self.drop_site_browser_if_chromium_changed(&merged);
+        self.settings = merged;
+        self.pending_ui_edits.clear();
+        self.refresh_settings_stamp();
+        Ok(())
+    }
+
+    /// Replace `self.settings` and `self.settings_stamp`, preserving runtime-only flags and any
+    /// pending UI edits, and dropping any cached browser if `chromium` changed. Bumps
+    /// `settings_rev` only when settings actually changed, so re-reading our own save after
+    /// [`Session::refresh_settings_stamp`] caches the file stamp without invalidating child runs'
+    /// tracked revisions.
     fn apply_settings_snapshot(&mut self, next: Settings, stamp: Option<crate::settings::SettingsStamp>) {
         let next = self.with_runtime_flags(next);
+        let next = self.with_pending_ui_edits(next);
         if next != self.settings {
             self.drop_site_browser_if_chromium_changed(&next);
             self.settings = next;
