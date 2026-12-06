@@ -694,6 +694,7 @@ impl AiHub {
         next.ai = table;
         next.save_to(&self.settings_path())?;
         s.settings = next;
+        s.refresh_settings_stamp();
         Ok(())
     }
 

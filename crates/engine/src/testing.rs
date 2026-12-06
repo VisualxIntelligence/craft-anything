@@ -44,3 +44,11 @@ pub fn live_browser(s: &mut Session) {
         s.settings.engines.tools.chromium = Some(PathBuf::from(exe));
     }
 }
+
+/// Cache a non-owning stub `SiteBrowser` in `session.ext` for testing browser eviction when
+/// `engines.tools.chromium` changes, without starting Chromium or touching the network.
+pub fn cache_stub_site_browser(session: &mut Session) -> Result<(), craft_anything_evidence::ToolError> {
+    let browser = crate::tools::website_tools::SiteBrowser::stub()?;
+    session.ext.insert(std::sync::Arc::new(browser));
+    Ok(())
+}
