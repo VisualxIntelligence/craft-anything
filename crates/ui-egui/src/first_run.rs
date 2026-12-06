@@ -103,9 +103,9 @@ fn welcome(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     ui.add(crate::app_icon(132.0));
     ui.add_space(theme::space::XL);
-    ui.label(theme::heading(tr("Craft Anything"), theme::TITLE));
+    crate::i18n::heading(ui, &tr("Craft Anything"), theme::TITLE);
     ui.add_space(theme::space::SM);
-    ui.label(RichText::new(tr("Find out how any software works, then craft your own.")).size(theme::LEAD).color(t.text_dim));
+    crate::i18n::rich_label(ui, &tr("Find out how any software works, then craft your own."), |r| r.size(theme::LEAD).color(t.text_dim));
     ui.add_space(theme::space::XXL);
     let width = ui.available_width();
     let card = 270.0;
@@ -133,7 +133,7 @@ fn welcome(app: &mut CraftApp, ui: &mut Ui) {
         choices(ui, card.min(width));
     }
     ui.add_space(theme::space::XL);
-    if widgets::link(ui, "Skip setup").on_hover_text(tr("Start with Simple mode; you can set up AI later in Settings.")).clicked() {
+    if crate::i18n::hover_text(widgets::link(ui, "Skip setup"), &tr("Start with Simple mode; you can set up AI later in Settings.")).clicked() {
         app.finish_first_run();
     }
 }
@@ -144,9 +144,9 @@ fn choice_card(ui: &mut Ui, w: f32, icon: &str, title: &str, blurb: &str) -> egu
 
 fn header(ui: &mut Ui, title: &str, sub: &str) {
     let t = Tokens::get(ui.ctx());
-    ui.label(theme::heading(tr(title), theme::TITLE));
+    crate::i18n::heading(ui, &tr(title), theme::TITLE);
     ui.add_space(theme::space::XS);
-    ui.label(RichText::new(tr(sub)).size(theme::BODY).color(t.text_dim));
+    crate::i18n::rich_label(ui, &tr(sub), |r| r.size(theme::BODY).color(t.text_dim));
     ui.add_space(theme::space::XL);
 }
 
@@ -165,13 +165,14 @@ fn brain(app: &mut CraftApp, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| match app.default_builder() {
             Some(name) => {
                 icons::show(ui, "check", theme::icon::MD, t.success);
-                ui.label(RichText::new(crate::i18n::trf("{name} builds what you make.", &[("name", &name)])).color(t.text_dim));
+                crate::i18n::rich_label(ui, &crate::i18n::trf("{name} builds what you make.", &[("name", &name)]), |r| r.color(t.text_dim));
             }
             None => {
                 icons::show(ui, "triangle-alert", theme::icon::MD, t.warning);
-                ui.label(
-                    RichText::new(tr("Nothing can build yet: install a coding agent such as Claude Code, Codex or Gemini CLI and sign in to it once (many sign in with your own subscription, so no API key is needed), or add an API key below."))
-                        .color(t.text_dim),
+                crate::i18n::rich_label(
+                    ui,
+                    &tr("Nothing can build yet: install a coding agent such as Claude Code, Codex or Gemini CLI and sign in to it once (many sign in with your own subscription, so no API key is needed), or add an API key below."),
+                    |r| r.color(t.text_dim),
                 );
             }
         });
@@ -194,7 +195,7 @@ fn brain(app: &mut CraftApp, ui: &mut Ui) {
     if app.detecting {
         ui.horizontal_wrapped(|ui| {
             ui.add(crate::widgets::Spinner::new().color(t.accent));
-            ui.label(RichText::new(tr("Looking for AI on this computer…")).color(t.text_dim));
+            crate::i18n::rich_label(ui, &tr("Looking for AI on this computer…"), |r| r.color(t.text_dim));
         });
     }
     ui.add_space(theme::space::SM);
@@ -209,7 +210,7 @@ fn brain(app: &mut CraftApp, ui: &mut Ui) {
             shown += 1;
         }
         if !app.detecting && shown == 0 && !detected.is_empty() {
-            ui.label(RichText::new(tr("Nothing of this kind was found.")).color(t.text_faint));
+            crate::i18n::rich_label(ui, &tr("Nothing of this kind was found."), |r| r.color(t.text_faint));
         }
         if !app.detecting && detected.is_empty() && app.backends.is_empty() {
             widgets::card(&t).show(ui, |ui| {
@@ -217,10 +218,11 @@ fn brain(app: &mut CraftApp, ui: &mut Ui) {
                 ui.horizontal_wrapped(|ui| {
                     icons::show(ui, "radar", theme::icon::XL, t.text_faint);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(tr("We didn't find an AI on this computer yet")).font(theme::medium(theme::BODY)));
-                        ui.label(
-                            RichText::new(tr("Install a coding agent such as Claude Code, Codex or Gemini CLI and sign in to it once, then press Look again. Many sign in with your own subscription, so no API key is needed. Or add any engine that speaks the OpenAI API, such as llama.cpp, or a hosted service with its key."))
-                                .color(t.text_dim),
+                        crate::i18n::rich_label(ui, &tr("We didn't find an AI on this computer yet"), |r| r.font(theme::medium(theme::BODY)));
+                        crate::i18n::rich_label(
+                            ui,
+                            &tr("Install a coding agent such as Claude Code, Codex or Gemini CLI and sign in to it once, then press Look again. Many sign in with your own subscription, so no API key is needed. Or add any engine that speaks the OpenAI API, such as llama.cpp, or a hosted service with its key."),
+                            |r| r.color(t.text_dim),
                         );
                     });
                 });
@@ -364,12 +366,12 @@ fn purpose(app: &mut CraftApp, ui: &mut Ui, width: f32) {
     // Shown, not a hover tip in link colour: a click on it did nothing and read as broken (#71).
     ui.scope(|ui| {
         ui.set_max_width(width);
-        ui.label(RichText::new(tr("Why we ask")).size(theme::SMALL).color(t.text_dim).strong());
-        ui.label(RichText::new(tr(
-            "Looking inside software you own or are allowed to examine is normal and often protected (learning, compatibility, security). Saying why helps you keep to it; it stays on this computer.",
-        ))
-        .size(theme::SMALL)
-        .color(t.text_dim));
+        crate::i18n::rich_label(ui, &tr("Why we ask"), |r| r.size(theme::SMALL).color(t.text_dim).strong());
+        crate::i18n::rich_label(
+            ui,
+            &tr("Looking inside software you own or are allowed to examine is normal and often protected (learning, compatibility, security). Saying why helps you keep to it; it stays on this computer."),
+            |r| r.size(theme::SMALL).color(t.text_dim),
+        );
     });
 }
 
@@ -390,21 +392,19 @@ fn done(app: &mut CraftApp, ui: &mut Ui) {
     ui.painter().rect(rect, rect.width() / 2.0, t.accent_soft, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
     icons::paint(ui, rect, "check", theme::icon::XXL, t.accent);
     ui.add_space(theme::space::LG);
-    ui.label(theme::heading(tr("You're all set"), theme::TITLE));
+    crate::i18n::heading(ui, &tr("You're all set"), theme::TITLE);
     ui.add_space(theme::space::SM);
     let brain = app.state.backend.clone().unwrap_or_else(|| tr("the built-in engines"));
     let builds = match app.default_builder() {
         Some(b) => crate::i18n::trf("{name} builds what you make; answers come from {brain}.", &[("name", &b), ("brain", &brain)]),
         None => crate::i18n::trf("Answers come from {brain}. To build, set up a coding agent in Settings → AI.", &[("brain", &brain)]),
     };
-    ui.label(RichText::new(builds).size(theme::BODY).color(t.text_dim));
+    crate::i18n::rich_label(ui, &builds, |r| r.size(theme::BODY).color(t.text_dim));
     ui.add_space(theme::space::SM);
-    ui.label(
-        RichText::new(tr(
-            "Say what you want to make, or drop an app or file on the window to look inside it. Everything runs in Clean room mode unless you switch on Deep.",
-        ))
-        .size(theme::BODY)
-        .color(t.text_dim),
+    crate::i18n::rich_label(
+        ui,
+        &tr("Say what you want to make, or drop an app or file on the window to look inside it. Everything runs in Clean room mode unless you switch on Deep."),
+        |r| r.size(theme::BODY).color(t.text_dim),
     );
     ui.add_space(theme::space::XXL);
     if widgets::primary_icon(ui, Some("rocket"), "Let's go", true).clicked() {

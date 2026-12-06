@@ -36,12 +36,12 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
             ui.add_space(pad);
             ui.vertical(|ui| {
                 ui.set_width(w);
-                ui.label(theme::heading(tr("Game files"), theme::TITLE));
+                crate::i18n::heading(ui, &tr("Game files"), theme::TITLE);
                 ui.add_space(theme::space::XS);
-                ui.label(
-                    RichText::new(tr("See what a game packs and save its pictures as PNG files. Only for games you made, or whose owner lets you."))
-                        .size(theme::BODY)
-                        .color(t.text_dim),
+                crate::i18n::rich_label(
+                    ui,
+                    &tr("See what a game packs and save its pictures as PNG files. Only for games you made, or whose owner lets you."),
+                    |r| r.size(theme::BODY).color(t.text_dim),
                 );
                 ui.add_space(theme::space::LG);
                 // Every look at a game's files reads them, which Clean room never does.
@@ -204,14 +204,16 @@ fn contents(app: &mut CraftApp, ui: &mut Ui) {
     let (_, _, saves) = kind_label(&g.open_kind);
     ui.add_space(theme::space::LG);
     let name = std::path::Path::new(&open).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    ui.label(theme::heading(format!("{} {name}", tr("Inside")), theme::SECTION));
+    crate::i18n::heading(ui, &format!("{} {name}", tr("Inside")), theme::SECTION);
     ui.add_space(theme::space::SM);
     if g.loading {
         widgets::working(ui, "Reading what's inside…", None);
         return;
     }
     if g.open_kind == "unreal_iostore" {
-        ui.label(RichText::new(tr("Pictures can't be saved from IoStore containers yet; you can see what's inside.")).color(t.text_faint).size(theme::CAPTION));
+        crate::i18n::rich_label(ui, &tr("Pictures can't be saved from IoStore containers yet; you can see what's inside."), |r| {
+            r.color(t.text_faint).size(theme::CAPTION)
+        });
         ui.add_space(theme::space::SM);
     }
     let r = ui.add(widgets::field(ui, &mut app.state.game.filter, "Filter by name").desired_width(320.0));
@@ -239,9 +241,9 @@ fn contents(app: &mut CraftApp, ui: &mut Ui) {
     }
     let total = app.state.game.rows.len();
     if total > rows.len() && needle.is_empty() {
-        ui.label(
-            RichText::new(trf("Showing {n}. Use the filter to find the rest.", &[("n", &rows.len().to_string())])).color(t.text_faint).size(theme::CAPTION),
-        );
+        crate::i18n::rich_label(ui, &trf("Showing {n}. Use the filter to find the rest.", &[("n", &rows.len().to_string())]), |r| {
+            r.color(t.text_faint).size(theme::CAPTION)
+        });
     }
     if let Some(item) = save {
         ask_to_save(app, open, item);
@@ -283,13 +285,12 @@ pub fn permission_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     ui.painter().rect_filled(rect, t.radius, t.accent_soft);
     icons::paint(ui, rect, "shield-check", theme::icon::XL, t.accent_ink);
     ui.add_space(theme::space::MD);
-    ui.label(theme::heading(tr("Do you have permission?"), theme::SECTION));
+    crate::i18n::heading(ui, &tr("Do you have permission?"), theme::SECTION);
     ui.add_space(theme::space::XS);
-    ui.label(
-        RichText::new(tr(
-            "Only take pictures out of games you made, or whose owner allows it. A game's art is usually protected by copyright and by the game's licence.",
-        ))
-        .color(t.text_dim),
+    crate::i18n::rich_label(
+        ui,
+        &tr("Only take pictures out of games you made, or whose owner allows it. A game's art is usually protected by copyright and by the game's licence."),
+        |r| r.color(t.text_dim),
     );
     ui.add_space(theme::space::LG);
     ui.horizontal(|ui| {
