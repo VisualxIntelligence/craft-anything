@@ -8,9 +8,77 @@ use craft_anything_ui_egui::CraftApp;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(test)]
+mod build_channel;
+mod build_flavor;
 #[cfg(any(windows, test))]
 mod renderer;
 mod start_guard;
+
+/// The version this build reports: the prepared nightly identity, or the workspace version.
+fn built_version() -> &'static str {
+    env!("CRAFT_ANYTHING_BUILT_VERSION")
+}
+
+/// The Nightly identity line every nightly script checks: `CraftAnything <version> (nightly-v1)`.
+fn nightly_version_line() -> String {
+    format!("CraftAnything {}", build_flavor::version(build_flavor::BuildFlavor::NightlyV1, built_version()))
+}
+
+/// Whether a refusal may also open a native message box. Never on macOS (rfd's alert needs the
+/// AppKit run loop this start has not reached).
+fn refusal_dialog(flavor: build_flavor::BuildFlavor, desktop_session: bool, macos: bool) -> bool {
+    build_flavor::needs_native_error(flavor, desktop_session) && !macos
+}
+
+fn report_launch_profile_error(error: &str) {
+    eprintln!("Craft Anything launch profile: {error}");
+    let desktop_session = cfg!(windows)
+        || cfg!(target_os = "macos")
+        || (cfg!(target_os = "linux") && ["DISPLAY", "WAYLAND_DISPLAY"].into_iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty())));
+    if refusal_dialog(build_flavor::COMPILED, desktop_session, cfg!(target_os = "macos")) {
+        let _ = rfd::MessageDialog::new()
+            .set_title("Craft Anything Nightly")
+            .set_description(error)
+            .set_level(rfd::MessageLevel::Error)
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
+    }
+}
+
+/// Select the immutable launch profile before logging, updates, or saved state, and answer
+/// version queries before any of that: `None` means the query has been answered.
+fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
+    let argv: Vec<_> = std::env::args_os().skip(1).collect();
+    // Standalone version probes also run in environments without a profile directory.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && argv.len() == 1 && argv.first().is_some_and(|arg| arg == "--version" || arg == "-V") {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "{}", nightly_version_line());
+        return None;
+    }
+    let spec = build_flavor::profile_spec();
+    let launch = craft_nightly::prepare_launch(build_flavor::COMPILED, &spec, argv, &craft_nightly::StartupOptions::new()).unwrap_or_else(|error| {
+        report_launch_profile_error(&error.to_string());
+        std::process::exit(2)
+    });
+    if launch.is_version_query() {
+        use std::io::Write as _;
+        let line = if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 {
+            nightly_version_line()
+        } else {
+            format!("craft-anything {}", env!("CARGO_PKG_VERSION"))
+        };
+        let _ = writeln!(std::io::stdout(), "{line}");
+        return None;
+    }
+    if let Some(root) = launch.profile.root()
+        && craft_anything_engine::settings::set_config_dir_override(root.to_path_buf()).is_err()
+    {
+        report_launch_profile_error("config directory override was already selected");
+        std::process::exit(2);
+    }
+    Some(launch.passthrough_args)
+}
 
 /// Set when this start draws with the software renderer (WARP), as with
 /// `CRAFT_ANYTHING_RENDERER=software`: the renderer chain chose it (see [`renderer`]), or the
@@ -21,20 +89,49 @@ static RETRY_IN_SOFTWARE: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 #[cfg(any(target_os = "linux", test))]
 mod linux_gpu;
 
+/// Find the first positional target, respecting the end-of-options boundary. The Launcher
+/// can supply filenames that look like options after its delimiter.
+fn startup_target(args: &[String]) -> Option<PathBuf> {
+    let mut literal = false;
+    for arg in args {
+        if literal || !arg.starts_with('-') {
+            return Some(PathBuf::from(arg));
+        }
+        if arg == "--" {
+            literal = true;
+        }
+    }
+    None
+}
+
 /// Opens the window on the engine and AI hub (a path on the command line opens as the first
 /// target); if the window can't start, says why and where its log is.
 fn main() -> eframe::Result {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
+    let Some(launch_args) = prepare_launch() else {
+        return Ok(());
+    };
+    let is_nightly = craft_nightly::current().is_some_and(craft_nightly::Profile::is_nightly);
+    // A nightly build is updated by the Launcher only, so it never finishes a stable update helper.
+    if !is_nightly && let Some(result) = craft_anything_ui_egui::updates::finish_helper() {
+        let failed = result.is_err();
+        if let Err(error) = result {
+            eprintln!("Update failed: {error}");
+        }
+        std::process::exit(i32::from(failed));
+    }
+    #[cfg(windows)]
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = launch_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    if !is_nightly && args.iter().take_while(|a| *a != "--").any(|a| a == "--version" || a == "-V") {
         println!("craft-anything {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     // A path on the command line (or from "Open with…") opens as the first target.
-    let open: Option<PathBuf> = args.iter().find(|a| !a.starts_with('-')).map(PathBuf::from);
+    let open: Option<PathBuf> = startup_target(&args);
     // The window app has no console: what goes wrong before (or instead of) a window is kept in
     // desktop.log beside the settings, so a start that shows nothing leaves a trace.
     log_to_file();
-    log::info!("starting {} (pid {})", env!("CARGO_PKG_VERSION"), std::process::id());
+    log::info!("starting {} (pid {})", if is_nightly { nightly_version_line() } else { env!("CARGO_PKG_VERSION").to_owned() }, std::process::id());
     // A driver that crashes natively leaves nothing behind but this mark (#74): the start after it
     // draws another way (on Windows, the next renderer, which is kept once it works).
     let config = craft_anything_engine::settings::config_dir();
@@ -60,11 +157,29 @@ fn main() -> eframe::Result {
         Ok(false) => {}
         Err(e) => log::warn!("couldn't save the OpenCode Go session id: {e}"),
     }
+    // Sessions a turn left unfinished when Craft Anything was killed mid-turn (#1115): they are
+    // otherwise swept at the next agent turn or on uninstall, and the agent's own service can
+    // resume one in the meantime. Off this thread: a delete over SSH can wait on a host that's
+    // away, and a start must not wait for it.
+    let startup_config = config.clone();
+    // The built-in adapters alone: a fork's adapters register elsewhere, and records they own are
+    // kept and cleaned at the next turn.
+    if let Err(e) = std::thread::Builder::new().name("unfinished-sessions".into()).spawn(move || {
+        let said =
+            craft_anything_ai::cli_agents::unfinished::sweep_at_startup(&startup_config, &craft_anything_ai::cli_agents::adapters::AgentAdapters::built_in());
+        for text in said {
+            log::info!("{text}");
+        }
+    }) {
+        log::warn!("couldn't start the unfinished-session sweep: {e}");
+    }
     log::info!("engine and AI ready; opening the window");
 
+    let window_title = if is_nightly { "Craft Anything Nightly" } else { "Craft Anything" };
+    let app_id = if is_nightly { "ai.storyteller.craft-anything.nightly-v1" } else { "ai.storyteller.craft-anything" };
     let viewport = eframe::egui::ViewportBuilder::default()
-        .with_title("Craft Anything")
-        .with_app_id("ai.storyteller.craft-anything")
+        .with_title(window_title)
+        .with_app_id(app_id)
         .with_inner_size([1360.0, 860.0])
         .with_min_inner_size([760.0, 520.0])
         .with_resizable(true)
@@ -79,10 +194,27 @@ fn main() -> eframe::Result {
     // On macOS a window icon replaces the Dock icon, and the bundle's own icon is the one padded to
     // Apple's icon grid (the full tile looked bigger than other apps', #102). An empty icon keeps
     // the bundle's; no icon at all would bring eframe's own.
-    let icon = if cfg!(target_os = "macos") { None } else { eframe::icon_data::from_png_bytes(craft_anything_ui_egui::APP_ICON_PNG).ok() };
+    let icon_bytes: &[u8] = if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 {
+        include_bytes!("../../../assets/app-icon/craft-anything-nightly.png")
+    } else {
+        craft_anything_ui_egui::APP_ICON_PNG
+    };
+    let icon = if cfg!(target_os = "macos") { None } else { eframe::icon_data::from_png_bytes(icon_bytes).ok() };
     let viewport = viewport.with_icon(Arc::new(icon.unwrap_or_default()));
-    #[cfg_attr(not(any(windows, target_os = "linux")), expect(unused_mut, reason = "only Windows and Linux pick their own graphics adapter"))]
-    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    let persistence_path = craft_nightly::current_root().map(|root| root.join("app.ron"));
+    let mut options = eframe::NativeOptions { viewport, persistence_path, ..Default::default() };
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        // egui-wgpu asks every GPU for textures of 8192 px at most, and the window's surface can't
+        // be larger, so on a display wider than that (5120 points at 2x) the app aborted before
+        // its window showed (#1639). Ask for what the GPU supports; never less than before.
+        let base = Arc::clone(&setup.device_descriptor);
+        setup.device_descriptor = Arc::new(move |adapter| {
+            let mut descriptor = base(adapter);
+            let limits = &mut descriptor.required_limits;
+            limits.max_texture_dimension_2d = limits.max_texture_dimension_2d.max(adapter.limits().max_texture_dimension_2d);
+            descriptor
+        });
+    }
     #[cfg(target_os = "linux")]
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         // egui-wgpu's default is the discrete GPU; on a laptop whose integrated GPU drives the
@@ -109,12 +241,15 @@ fn main() -> eframe::Result {
     // loop isn't retried; the app only reports the failure (below) and exits.
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
-            "Craft Anything",
+            window_title,
             options,
             Box::new(move |cc| {
                 log::info!("window open");
                 CraftApp::setup_context(&cc.egui_ctx);
                 let mut app = CraftApp::new(engine, hub);
+                if !is_nightly {
+                    app.show_update_outcome_on_start();
+                }
                 // The window is built hidden and its first frame is drawn afterwards, where a graphics
                 // driver may still crash: the mark stays until frames have been shown (#74).
                 app.after_first_frames(move || {
@@ -143,7 +278,7 @@ fn main() -> eframe::Result {
                 && let Some(next) = renderer.and_then(|r| renderer::relaunch_with(r, &e.to_string()))
                 && {
                     start_guard::release();
-                    relaunch(&args)
+                    relaunch(&raw_args)
                 }
             {
                 log::warn!("starting again with {}", next.title());
@@ -411,6 +546,16 @@ mod graphics_tests {
     use super::*;
     use eframe::wgpu::Dx12Compiler;
 
+    #[test]
+    fn startup_target_preserves_option_looking_filenames_after_a_delimiter() {
+        let target = |words: &[&str]| startup_target(&words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>());
+        assert_eq!(target(&["--", "--report.txt"]), Some(PathBuf::from("--report.txt")));
+        assert_eq!(target(&["report.txt", "--", "-V"]), Some(PathBuf::from("report.txt")));
+        assert_eq!(target(&["--", "--"]), Some(PathBuf::from("--")));
+        assert_eq!(target(&["--"]), None);
+        assert_eq!(target(&["--other", "report.txt"]), Some(PathBuf::from("report.txt")));
+    }
+
     /// A panic before the window showed becomes the error the start-failure dialog shows: wgpu's
     /// own message when there is one (`panic!` with a literal or a formatted string).
     #[test]
@@ -495,5 +640,16 @@ mod graphics_tests {
         assert_eq!(next_start_note(Some(Renderer::Dx12), false), " The next start will draw with Windows' software renderer.");
         assert_eq!(next_start_note(Some(Renderer::Dx12), true), "");
         assert_eq!(next_start_note(None, false), "", "a renderer from the environment is never changed");
+    }
+
+    #[test]
+    fn nightly_version_line_and_refusal_dialog_follow_channel_and_platform() {
+        assert_eq!(built_version(), env!("CRAFT_ANYTHING_BUILT_VERSION"));
+        assert!(nightly_version_line().starts_with("CraftAnything "));
+        assert!(nightly_version_line().ends_with(" (nightly-v1)"));
+        assert!(refusal_dialog(build_flavor::BuildFlavor::NightlyV1, true, false));
+        assert!(!refusal_dialog(build_flavor::BuildFlavor::NightlyV1, true, true));
+        assert!(!refusal_dialog(build_flavor::BuildFlavor::NightlyV1, false, false));
+        assert!(!refusal_dialog(build_flavor::BuildFlavor::Stable, true, false));
     }
 }

@@ -19,6 +19,7 @@ pub const TOOLS: &[&str] = &[
     "core_target_close",
     "core_evidence_show",
     "core_evidence_browse",
+    "core_evidence_groups_list",
     "core_evidence_export",
     "core_evidence_import",
     "core_unknowns_show",
@@ -55,11 +56,13 @@ pub const TOOLS: &[&str] = &[
     "project_open_folder",
     "project_assets_budget",
     "project_assets_allow",
+    "project_usage_reset",
     "project_rename",
     "project_duplicate",
     "project_delete",
     "project_questions_set",
     "project_approvals_set",
+    "project_builder_set",
     "project_build_finish",
     "project_pin_create",
     "project_pins_list",
@@ -78,6 +81,7 @@ pub const TOOLS: &[&str] = &[
     "rebuild_stop",
     // The builder's own project.
     "build_files_list",
+    "build_files_search",
     "build_file_read",
     "build_file_write",
     "build_file_edit",
@@ -91,6 +95,7 @@ pub const TOOLS: &[&str] = &[
     "engines_list",
     "engines_install",
     "engines_app_open",
+    "engines_analysis_stop",
     "engines_adb_check",
     "engines_apktool_check",
     "engines_jeb_check",
@@ -98,6 +103,7 @@ pub const TOOLS: &[&str] = &[
     "plugins_list",
     "plugins_refresh",
     "plugins_add",
+    "plugins_test",
     "plugins_remove",
     "setup_plan",
     "setup_apply",
@@ -110,6 +116,10 @@ pub const TOOLS: &[&str] = &[
     "web_page_screenshot_take",
     "web_pixels_compare",
     "web_site_close",
+    // Signing in as yourself in a visible window, and forgetting that sign-in: still a user's view
+    // from outside (a policy call; drop these two lines to make them Deep-only).
+    "web_site_sign_in",
+    "web_site_sign_out",
     // Checks a script's form; it touches no target and starts no browser.
     "web_walkthrough_check",
     // A program watched from outside: its window, the controls on its screen, a recorded run.
@@ -167,7 +177,7 @@ mod tests {
     #[test]
     fn every_engine_tool_in_the_table_exists_and_none_is_listed_twice() {
         let r = crate::Registry::with_all_tools();
-        let higher_layers = ["rebuild_", "assets_key_", "ai_", "setup_"];
+        let higher_layers = ["rebuild_", "assets_key_", "ai_", "setup_", "project_builder_"];
         for id in TOOLS {
             assert!(r.get(id).is_some() || higher_layers.iter().any(|p| id.starts_with(p)), "{id} isn't a tool");
             assert_eq!(TOOLS.iter().filter(|t| *t == id).count(), 1, "{id} is listed twice");

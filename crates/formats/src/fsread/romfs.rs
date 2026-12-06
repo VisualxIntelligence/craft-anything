@@ -6,6 +6,7 @@
 
 use super::{FsEntry, FsImage, Limits, is_dot, join};
 use crate::bytes::Reader;
+use std::collections::BTreeSet;
 
 fn align16(n: usize) -> Option<usize> {
     n.checked_add(15).map(|v| v & !15)
@@ -14,11 +15,12 @@ fn align16(n: usize) -> Option<usize> {
 /// Name field length (NUL-terminated, rounded up to 16), and the trimmed name.
 fn name_at(data: &[u8], off: usize, max_name: usize) -> Option<(String, usize)> {
     let rest = data.get(off..)?;
-    let end = rest.iter().take(max_name.clamp(1, 1024)).position(|&b| b == 0)?;
+    let end = rest.iter().take(max_name.min(1024) + 1).position(|&b| b == 0)?;
     let name = String::from_utf8_lossy(rest.get(..end)?).into_owned();
     Some((name, align16(end + 1)?))
 }
 
+/// Read a ROMFS image within the caller's recovery limits.
 pub fn read(data: &[u8], limits: &Limits) -> FsImage {
     let mut img = FsImage::new("romfs");
     let r = Reader::new(data);
@@ -48,12 +50,12 @@ pub fn read(data: &[u8], limits: &Limits) -> FsImage {
         img.complete = false;
         return img;
     };
-    let mut visited: Vec<usize> = Vec::new();
+    let mut visited = BTreeSet::new();
     // A dot-named root is the container itself, not a child to skip with `.` and `..`.
     let root_container = r.u32_be(root).is_some_and(|kind| kind & 7 == 1)
-        && root.checked_add(16).and_then(|at| name_at(data, at, limits.max_name)).is_some_and(|(name, _)| name == "." || name.is_empty());
+        && root.checked_add(16).and_then(|at| name_at(data, at, limits.max_name.max(1))).is_some_and(|(name, _)| name == "." || name.is_empty());
     if root_container {
-        visited.push(root);
+        visited.insert(root);
         let first = root.checked_add(4).and_then(|at| r.u32_be(at)).unwrap_or(0) as usize;
         walk(data, first, "", limits, &mut img, &mut visited, 0);
     } else {
@@ -63,7 +65,7 @@ pub fn read(data: &[u8], limits: &Limits) -> FsImage {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk(data: &[u8], first: usize, parent: &str, limits: &Limits, img: &mut FsImage, visited: &mut Vec<usize>, depth: usize) {
+fn walk(data: &[u8], first: usize, parent: &str, limits: &Limits, img: &mut FsImage, visited: &mut BTreeSet<usize>, depth: usize) {
     if depth > limits.max_depth {
         img.warn("directory nesting limit reached");
         img.complete = false;
@@ -82,12 +84,11 @@ fn walk(data: &[u8], first: usize, parent: &str, limits: &Limits, img: &mut FsIm
             img.complete = false;
             return;
         }
-        if visited.contains(&off) {
+        if !visited.insert(off) {
             img.warn("romfs header cycle detected");
             img.complete = false;
             return;
         }
-        visited.push(off);
         siblings += 1;
         if siblings > limits.max_entries {
             img.complete = false;
@@ -111,6 +112,64 @@ fn walk(data: &[u8], first: usize, parent: &str, limits: &Limits, img: &mut FsIm
                     img.entries.push(FsEntry::dir(path.clone()));
                     if spec != 0 {
                         walk(data, spec, &path, limits, img, visited, depth + 1);
+                    }
+                }
+                0 => {
+                    // Hard link: `spec` points at the target header. Resolve
+                    // (bounded, cycle-checked) and emit the target's entry here.
+                    let mut target_off = spec;
+                    let mut resolved: Option<(usize, usize, usize, usize)> = None;
+                    let mut seen: BTreeSet<usize> = BTreeSet::new();
+                    let mut steps = 0usize;
+                    while target_off != 0 && steps <= limits.max_depth + 1 {
+                        if !target_off.is_multiple_of(16) || r.slice(target_off, 16).is_none() {
+                            break;
+                        }
+                        if !seen.insert(target_off) {
+                            // cycle in hard-link chain
+                            break;
+                        }
+                        let Some(raw) = r.u32_be(target_off) else {
+                            break;
+                        };
+                        let tft = (raw & 0x7) as usize;
+                        if tft != 0 {
+                            let tsize = r.u32_be(target_off + 8).unwrap_or(0) as usize;
+                            let Some((_, tnamelen)) = name_at(data, target_off + 16, limits.max_name) else {
+                                break;
+                            };
+                            resolved = Some((target_off, tft, tsize, tnamelen));
+                            break;
+                        }
+                        target_off = r.u32_be(target_off + 4).unwrap_or(0) as usize;
+                        steps += 1;
+                    }
+                    match resolved {
+                        Some((_toff, 1, _tsize, _)) => {
+                            img.entries.push(FsEntry::dir(path.clone()));
+                        }
+                        Some((toff, 2 | 3, tsize, tnamelen)) => {
+                            let target_ftype = r.u32_be(toff).unwrap_or(0) & 0x7;
+                            let payload = (tsize as u64 <= limits.max_file_bytes && img.bytes.saturating_add(tsize as u64) <= limits.max_total_bytes)
+                                .then_some(toff + 16)
+                                .and_then(|start| start.checked_add(tnamelen))
+                                .and_then(|start| r.slice(start, tsize));
+                            if payload.is_some() {
+                                img.bytes = img.bytes.saturating_add(tsize as u64);
+                            } else {
+                                img.warn(format!("{path}: entry data not recovered (size/bounds)"));
+                                img.complete = false;
+                            }
+                            if target_ftype == 2 {
+                                img.entries.push(FsEntry::file(path, tsize as u64, payload.map(<[u8]>::to_vec)));
+                            } else {
+                                let symlink_target = payload.map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+                                img.entries.push(FsEntry { path, kind: super::FsKind::Symlink, size: tsize as u64, symlink_target, data: None });
+                            }
+                        }
+                        _ => {
+                            img.entries.push(FsEntry { path, kind: super::FsKind::Other, size: 0, symlink_target: None, data: None });
+                        }
                     }
                 }
                 2 | 3 => {
@@ -141,6 +200,117 @@ fn walk(data: &[u8], first: usize, parent: &str, limits: &Limits, img: &mut FsIm
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A zero name budget rejects stored names while still recognizing root containers.
+    #[test]
+    fn zero_name_limit_preserves_root_recognition() {
+        let limits = Limits { max_name: 0, ..Limits::default() };
+        let mut file = craft_anything_testkit::firmware::romfs_image();
+        file[32..36].copy_from_slice(&2u32.to_be_bytes());
+        file[36..44].fill(0);
+        file[48..50].copy_from_slice(b"a\0");
+        let image = read(&file, &limits);
+        assert!(image.entries.is_empty());
+        assert!(!image.complete);
+        for name in [b".\0".as_slice(), b"\0".as_slice()] {
+            let mut directory = file.clone();
+            directory[32..36].copy_from_slice(&1u32.to_be_bytes());
+            directory[48..48 + name.len()].copy_from_slice(name);
+            let image = read(&directory, &limits);
+            assert!(image.entries.is_empty());
+            assert!(image.complete, "{:?}", image.warnings);
+        }
+    }
+
+    fn wide_image(count: usize, cycle: Option<u32>) -> Vec<u8> {
+        fn put(data: &mut [u8], at: usize, value: u32) {
+            data[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        fn checksum(data: &mut [u8], start: usize, length: usize, at: usize) {
+            let sum = data[start..start + length].as_chunks::<4>().0.iter().fold(0u32, |sum, word| sum.wrapping_add(u32::from_be_bytes(*word)));
+            put(data, at, 0u32.wrapping_sub(sum));
+        }
+        let size = 96 + count * 48;
+        let mut data = vec![0; size.next_multiple_of(1024)];
+        data[..8].copy_from_slice(b"-rom1fs-");
+        put(&mut data, 8, size as u32);
+        data[16..21].copy_from_slice(b"tests");
+        put(&mut data, 32, 1);
+        put(&mut data, 36, 64);
+        data[48] = b'.';
+        checksum(&mut data, 32, 32, 44);
+        put(&mut data, 64, 96);
+        put(&mut data, 68, 32);
+        data[80..82].copy_from_slice(b"..");
+        checksum(&mut data, 64, 32, 76);
+        for i in 0..count {
+            let at = 96 + i * 48;
+            let next = if i + 1 < count { (at + 48) as u32 } else { cycle.unwrap_or(0) };
+            put(&mut data, at, next | 2);
+            put(&mut data, at + 8, 1);
+            let name = format!("item{i:05}");
+            data[at + 16..at + 16 + name.len()].copy_from_slice(name.as_bytes());
+            checksum(&mut data, at, 32, at + 12);
+            data[at + 32] = i as u8;
+        }
+        checksum(&mut data, 0, size.min(512), 12);
+        data
+    }
+
+    #[test]
+    fn wide_sibling_walk_keeps_order_limits_and_cycle_detection() {
+        let bytes = wide_image(4096, None);
+        let image = read(&bytes, &Limits::default());
+        assert!(image.complete, "{:?}", image.warnings);
+        assert_eq!(image.entries.len(), 4096);
+        assert_eq!(image.bytes, 4096);
+        for (i, entry) in image.entries.iter().enumerate() {
+            assert_eq!(entry.path, format!("item{i:05}"));
+            assert_eq!(entry.data.as_deref(), Some(&[i as u8][..]));
+        }
+        let limited = read(&bytes, &Limits { max_entries: 17, ..Limits::default() });
+        assert!(!limited.complete);
+        // The existing sibling-work limit also counts the skipped `..` header.
+        assert_eq!(limited.entries, image.entries[..16]);
+        assert_eq!(limited.bytes, 16);
+        for target in [32, 96] {
+            let cyclic = read(&wide_image(4096, Some(target)), &Limits::default());
+            assert!(!cyclic.complete);
+            assert_eq!(cyclic.entries, image.entries);
+            assert!(cyclic.warnings.iter().any(|warning| warning.contains("header cycle")));
+        }
+    }
+
+    /// Names at the configured byte limit fit while longer names stop recovery.
+    #[test]
+    fn name_limit_counts_name_bytes_without_terminator() {
+        let mut data = craft_anything_testkit::firmware::romfs_image();
+        let limits = Limits { max_name: 12, ..Limits::default() };
+        data[80..92].copy_from_slice(b"readme12.txt");
+        data[92] = 0;
+        let image = read(&data, &limits);
+        assert!(image.complete, "{:?}", image.warnings);
+        assert!(image.entries.iter().any(|entry| entry.path == "readme12.txt"));
+        data[92] = b'x';
+        data[93] = 0;
+        assert!(!read(&data, &limits).complete);
+    }
+
+    #[test]
+    fn romfs_hardlink_entry_resolves_to_target() {
+        let mut bytes = wide_image(2, None);
+        let first = 96usize;
+        let second = 144usize;
+        bytes[second..second + 4].copy_from_slice(&0u32.to_be_bytes());
+        bytes[second + 4..second + 8].copy_from_slice(&(first as u32).to_be_bytes());
+        bytes[second + 8..second + 12].copy_from_slice(&0u32.to_be_bytes());
+        let image = read(&bytes, &Limits::default());
+        assert!(image.complete, "{:?}", image.warnings);
+        let e = image.entries.iter().find(|e| e.path == "item00001").expect("hardlink entry");
+        assert_eq!(e.kind, super::super::FsKind::File);
+        assert_eq!(e.size, 1);
+        assert_eq!(e.data.as_deref(), Some(&[0u8][..]));
+    }
 
     #[test]
     fn reads_a_small_image() {

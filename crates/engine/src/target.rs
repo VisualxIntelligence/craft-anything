@@ -2,11 +2,15 @@
 
 use craft_anything_evidence::{ErrorCode, Subject, ToolError, sha256_hex};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Biggest file we load into memory. Bigger inputs get a clear error rather than an OOM.
 pub const MAX_TARGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Fixed chunk size used when streaming a file through SHA-256 to avoid buffering the whole file.
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
 
 pub type TargetId = String;
 
@@ -90,6 +94,8 @@ pub enum TargetKind {
     DosCom,
     /// Raw bytes with a user-declared architecture (firmware, shellcode).
     RawBinary,
+    /// Plain text, such as notes, source files and settings.
+    Text,
     Unknown,
 }
 
@@ -116,6 +122,7 @@ impl TargetKind {
             TargetKind::Sqlite => "A SQLite database (how an app stores its data)",
             TargetKind::DosCom => "A DOS program",
             TargetKind::RawBinary => "Raw machine code",
+            TargetKind::Text => "A text file (notes, source code or settings)",
             TargetKind::Unknown => "A file we don't recognise yet",
         }
     }
@@ -125,40 +132,87 @@ impl TargetKind {
     }
 }
 
+/// Whether an otherwise unknown file looks like text. Inspect at most 8 KiB:
+/// a byte-order mark counts as text, otherwise require valid UTF-8, no NULs
+/// and few control bytes. Empty input is not text.
+pub fn looks_like_text(bytes: &[u8]) -> bool {
+    const SNIFF: usize = 8 * 1024;
+    if bytes.starts_with(b"\xEF\xBB\xBF") || bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") {
+        return true;
+    }
+    let head = bytes.get(..bytes.len().min(SNIFF)).unwrap_or_default();
+    if head.is_empty() || head.contains(&0) {
+        return false;
+    }
+    let cut_at_end = bytes.len() > SNIFF;
+    let mut chunks = head.utf8_chunks().peekable();
+    while let Some(chunk) = chunks.next() {
+        // The window may end inside a character; only that last sequence may be incomplete.
+        let last = chunks.peek().is_none();
+        if !chunk.invalid().is_empty() && !(last && cut_at_end && chunk.invalid().len() < 4) {
+            return false;
+        }
+    }
+    let control = head.iter().filter(|b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b)).count();
+    control.saturating_mul(100) <= head.len()
+}
+
 /// Sniff the kind from the first bytes (and the name, only to break ties).
+///
+/// Signatures come from the shared `craft_sniff` table; the tie-breaks that need our own parsers
+/// (managed PE, Java class or universal Mach-O, APK by its manifest) and the kinds with no
+/// signature (ASAR, XML plists, captures, scripts, text) stay here.
 pub fn sniff(bytes: &[u8], name: &str) -> TargetKind {
+    use craft_sniff::Kind;
     let lower = name.to_ascii_lowercase();
-    let starts = |m: &[u8]| bytes.starts_with(m);
-    if starts(b"SQLite format 3\0") {
-        TargetKind::Sqlite
-    } else if starts(b"\x7fELF") {
-        TargetKind::Elf
-    } else if starts(b"MZ") {
-        if craft_anything_formats::pe_is_managed(bytes) { TargetKind::Managed } else { TargetKind::Pe }
-    } else if starts(&[0xfe, 0xed, 0xfa, 0xce]) || starts(&[0xfe, 0xed, 0xfa, 0xcf]) || starts(&[0xce, 0xfa, 0xed, 0xfe]) || starts(&[0xcf, 0xfa, 0xed, 0xfe]) {
-        TargetKind::MachO
-    } else if starts(&[0xca, 0xfe, 0xba, 0xbe]) {
-        // Both a Java class and a big-endian fat Mach-O start 0xCAFEBABE. A class has a plausible
+    match craft_sniff::identify(bytes) {
+        Some(Kind::Sqlite) => TargetKind::Sqlite,
+        Some(Kind::Elf) => TargetKind::Elf,
+        Some(Kind::Pe | Kind::DosExecutable) => {
+            if craft_anything_formats::pe_is_managed(bytes) {
+                TargetKind::Managed
+            } else {
+                TargetKind::Pe
+            }
+        }
+        Some(Kind::MachO) => TargetKind::MachO,
+        // Both a Java class and a universal Mach-O start 0xCAFEBABE. A class has a plausible
         // major version where a fat binary has a small big-endian architecture count, so prefer
         // the .class extension, then the version check.
-        if lower.ends_with(".class") || craft_anything_formats::java_class::is_class(bytes) { TargetKind::JavaClass } else { TargetKind::MachOFat }
-    } else if starts(b"\0asm") {
-        TargetKind::Wasm
-    } else if starts(b"dex\n") {
-        TargetKind::Dex
-    } else if starts(b"PK\x03\x04") || starts(b"PK\x05\x06") {
-        if lower.ends_with(".apk") || lower.ends_with(".aab") || lower.ends_with(".xapk") {
-            TargetKind::Apk
-        } else if lower.ends_with(".jar") || lower.ends_with(".war") {
-            TargetKind::Jar
-        } else if craft_anything_formats::zip_has_entry(bytes, "AndroidManifest.xml") {
-            TargetKind::Apk
-        } else {
-            TargetKind::Zip
+        Some(Kind::MachOFat | Kind::JavaClass) => {
+            if lower.ends_with(".class") || craft_anything_formats::java_class::is_class(bytes) {
+                TargetKind::JavaClass
+            } else {
+                TargetKind::MachOFat
+            }
         }
-    } else if lower.ends_with(".asar") || craft_anything_formats::looks_like_asar(bytes) {
+        Some(Kind::Wasm) => TargetKind::Wasm,
+        Some(Kind::Dex) => TargetKind::Dex,
+        Some(Kind::Zip) => sniff_zip(bytes, &lower),
+        Some(Kind::BinaryPlist) => TargetKind::Plist,
+        Some(_) => TargetKind::Unknown,
+        None => sniff_unsigned(bytes, &lower),
+    }
+}
+
+/// A ZIP is an APK or a JAR by its name, then an APK by its manifest.
+fn sniff_zip(bytes: &[u8], lower: &str) -> TargetKind {
+    if lower.ends_with(".apk") || lower.ends_with(".aab") || lower.ends_with(".xapk") {
+        TargetKind::Apk
+    } else if lower.ends_with(".jar") || lower.ends_with(".war") {
+        TargetKind::Jar
+    } else if craft_anything_formats::zip_has_entry(bytes, "AndroidManifest.xml") {
+        TargetKind::Apk
+    } else {
+        TargetKind::Zip
+    }
+}
+
+/// The kinds the shared table has no signature for, told apart by name and content.
+fn sniff_unsigned(bytes: &[u8], lower: &str) -> TargetKind {
+    if lower.ends_with(".asar") || craft_anything_formats::looks_like_asar(bytes) {
         TargetKind::Asar
-    } else if starts(b"bplist00") || (lower.ends_with(".plist") && bytes.windows(6).take(512).any(|w| w == b"<plist")) {
+    } else if lower.ends_with(".plist") && bytes.windows(6).take(512).any(|w| w == b"<plist") {
         TargetKind::Plist
     } else if lower.ends_with(".har") {
         TargetKind::NetworkCapture
@@ -166,6 +220,8 @@ pub fn sniff(bytes: &[u8], name: &str) -> TargetKind {
         TargetKind::DosCom
     } else if [".js", ".mjs", ".cjs", ".html", ".htm", ".ts"].iter().any(|e| lower.ends_with(e)) {
         TargetKind::Script
+    } else if looks_like_text(bytes) {
+        TargetKind::Text
     } else {
         TargetKind::Unknown
     }
@@ -211,10 +267,7 @@ impl Target {
                 raw: None,
             });
         }
-        if meta.len() > MAX_TARGET_BYTES {
-            return Err(ToolError::new(ErrorCode::OverLimit, format!("{} is {} bytes; the limit is {MAX_TARGET_BYTES}", path.display(), meta.len())));
-        }
-        let bytes = std::fs::read(path).map_err(|e| ToolError::io(path.display(), e))?;
+        let bytes = craft_anything_platform::fs::read_file_capped(path, MAX_TARGET_BYTES)?;
         Ok(Target::from_bytes(path.to_path_buf(), name, bytes))
     }
 
@@ -230,16 +283,73 @@ impl Target {
 
     /// Fail if the file on disk no longer matches what we loaded.
     pub fn check_unchanged(&self) -> Result<(), ToolError> {
+        self.check_unchanged_with_cap(MAX_TARGET_BYTES)
+    }
+
+    /// Fail if the file on disk no longer matches what we loaded, refusing files larger than `cap`.
+    fn check_unchanged_with_cap(&self, cap: u64) -> Result<(), ToolError> {
         if self.kind == TargetKind::Directory {
             return Ok(());
         }
-        match std::fs::read(&self.path) {
-            Ok(b) if sha256_hex(&b) == self.sha256 => Ok(()),
-            Ok(_) => Err(ToolError::new(ErrorCode::FileChanged, format!("{} changed on disk since it was opened", self.path.display()))
-                .with_remediation("Open it again to analyse the new version.")),
-            Err(e) => Err(ToolError::io(self.path.display(), e)),
+        let digest = hash_file_capped(&self.path, cap)?;
+        if digest == self.sha256 {
+            Ok(())
+        } else {
+            Err(ToolError::new(ErrorCode::FileChanged, format!("{} changed on disk since it was opened", self.path.display()))
+                .with_remediation("Open it again to analyse the new version."))
         }
     }
+}
+
+/// Build the `OverLimit` error returned when a streamed hash reads past `cap`.
+fn hash_read_over_limit(path: &Path, cap: u64) -> ToolError {
+    ToolError::new(ErrorCode::OverLimit, format!("{} contains more than {cap} bytes; the read limit was reached", path.display()))
+        .with_remediation("Raise the size limit parameter if you really want to read it.")
+}
+
+/// Stream up to `cap` bytes from `reader` through SHA-256 and return the lowercase hex digest.
+/// Probes one byte past `cap` without overflowing `cap`, returning `OverLimit` if more bytes exist.
+fn hash_reader_capped<R: std::io::Read>(reader: &mut R, path: &Path, cap: u64) -> Result<String, ToolError> {
+    let mut hasher = Sha256::new();
+    let mut chunk = vec![0u8; HASH_CHUNK_BYTES];
+    let mut total: u64 = 0;
+    loop {
+        let remaining = cap.saturating_sub(total);
+        let to_read = if remaining == 0 { 1 } else { usize::try_from(remaining).unwrap_or(chunk.len()).min(chunk.len()) };
+        let Some(buf) = chunk.get_mut(..to_read) else {
+            return Err(ToolError::io(path.display(), std::io::Error::other("hash chunk slice out of bounds")));
+        };
+        match reader.read(buf) {
+            Ok(0) => return Ok(hex::encode(hasher.finalize())),
+            Ok(n) => {
+                let Some(slice) = chunk.get(..to_read).and_then(|window| window.get(..n)) else {
+                    return Err(ToolError::io(path.display(), std::io::Error::other("reader returned more bytes than requested")));
+                };
+                if remaining == 0 {
+                    return Err(hash_read_over_limit(path, cap));
+                }
+                let next_total = total.checked_add(n as u64).ok_or_else(|| hash_read_over_limit(path, cap))?;
+                if next_total > cap {
+                    return Err(hash_read_over_limit(path, cap));
+                }
+                hasher.update(slice);
+                total = next_total;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(ToolError::io(path.display(), error)),
+        }
+    }
+}
+
+/// Hash a regular file in fixed-size chunks, refusing files larger than `cap` bytes either by
+/// metadata size or by bytes streamed.
+fn hash_file_capped(path: &Path, cap: u64) -> Result<String, ToolError> {
+    let (mut file, metadata) = craft_anything_platform::fs::open_regular_file(path)?;
+    if metadata.len() > cap {
+        return Err(ToolError::new(ErrorCode::OverLimit, format!("{} is {} bytes; the limit is {cap}", path.display(), metadata.len()))
+            .with_remediation("Raise the size limit parameter if you really want to read it."));
+    }
+    hash_reader_capped(&mut file, path, cap)
 }
 
 #[cfg(test)]
@@ -254,7 +364,153 @@ mod tests {
         assert_eq!(sniff(b"PK\x03\x04", "app.apk"), TargetKind::Apk);
         assert_eq!(sniff(b"bplist00", "Info.plist"), TargetKind::Plist);
         assert_eq!(sniff(b"SQLite format 3\0\x10\x00", "app.db"), TargetKind::Sqlite);
+        assert_eq!(sniff(b"\xcf\xfa\xed\xfe\x07\0\0\x01", "tool"), TargetKind::MachO);
+        assert_eq!(sniff(b"\xca\xfe\xba\xbe\0\0\0\x02", "tool"), TargetKind::MachOFat);
+        assert_eq!(sniff(b"\xca\xfe\xba\xbf\0\0\0\x02", "tool"), TargetKind::MachOFat);
+        assert_eq!(sniff(b"\xca\xfe\xba\xbe\0\0\0\x41", "Main"), TargetKind::JavaClass);
+        assert_eq!(sniff(b"\xca\xfe\xba\xbe\0\0\0\x02", "Main.class"), TargetKind::JavaClass);
+        assert_eq!(sniff(b"MZ\x90\0", "setup.exe"), TargetKind::Pe);
+        assert_eq!(sniff(b"PK\x03\x04", "lib.jar"), TargetKind::Jar);
+        assert_eq!(sniff(b"PK\x05\x06\0\0\0\0", "empty.zip"), TargetKind::Zip);
+        assert_eq!(sniff(b"<?xml?><plist version=\"1.0\"/>", "Info.plist"), TargetKind::Plist);
+        // Media and archives the shared table names are not targets we inspect by kind.
+        assert_eq!(sniff(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", "icon.png"), TargetKind::Unknown);
+        assert_eq!(sniff(b"070701", "archive.cpio"), TargetKind::Unknown);
         assert_eq!(sniff(b"", "x"), TargetKind::Unknown);
         assert_eq!(sniff(b"console.log(1)", "main.js"), TargetKind::Script);
+        assert_eq!(sniff(b"# Notes\n", "notes.md"), TargetKind::Text);
+        assert_eq!(sniff(b"key = true\n", "config.toml"), TargetKind::Text);
+        assert_eq!(sniff(b"\xEF\xBB\xBFhello", "notes.txt"), TargetKind::Text);
+        assert_eq!(sniff(b"\xFF\xFEh\0i\0", "notes.txt"), TargetKind::Text);
+        assert_eq!(sniff(b"\0\xFF\x02", "notes.md"), TargetKind::Unknown);
+        // The bytes decide, not the name: a gzip stream called `.txt` is not text.
+        assert_eq!(sniff(b"\x1f\x8b\x08\x00\x00\x00", "notes.txt"), TargetKind::Unknown);
+        assert_eq!(sniff(b"", "empty.txt"), TargetKind::Unknown);
+        assert_eq!(TargetKind::Text.id(), "text");
+        assert!(TargetKind::Text.plain().contains("text file"));
+    }
+
+    /// Guards that chunked target rechecking matches `sha256_hex` across multiple chunks, detects
+    /// a rewritten file as `FileChanged`, and still accepts directory targets.
+    #[test]
+    fn recheck_hashes_multi_chunk_file_and_detects_rewrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.bin");
+        let mut bytes: Vec<u8> = (0..(HASH_CHUNK_BYTES * 2 + 333)).map(|i| ((i * 31) % 256) as u8).collect();
+        std::fs::write(&file, &bytes).unwrap();
+
+        assert_eq!(hash_file_capped(&file, bytes.len() as u64).unwrap(), sha256_hex(&bytes));
+        let target = Target::load(&file).unwrap();
+        assert!(target.check_unchanged().is_ok());
+        assert!(target.check_unchanged_with_cap(bytes.len() as u64).is_ok());
+
+        bytes[HASH_CHUNK_BYTES + 17] ^= 0xff;
+        std::fs::write(&file, &bytes).unwrap();
+        let changed = target.check_unchanged().unwrap_err();
+        assert_eq!(changed.code, ErrorCode::FileChanged);
+        assert!(changed.message.contains("changed on disk"), "unexpected message: {}", changed.message);
+        assert!(changed.remediation.as_deref().is_some_and(|r| r.contains("Open it again")));
+
+        let dir_target = Target::load(dir.path()).unwrap();
+        assert!(dir_target.check_unchanged().is_ok());
+    }
+
+    /// Guards that target rechecking enforces the byte cap both from file metadata and while
+    /// streaming past the cap, while accepting files at the exact cap.
+    #[test]
+    fn recheck_enforces_exact_cap_and_rejects_metadata_and_streaming_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("capped.bin");
+        let payload = vec![0x5au8; HASH_CHUNK_BYTES + 129];
+        std::fs::write(&file, &payload).unwrap();
+
+        let target = Target::load(&file).unwrap();
+        assert!(target.check_unchanged_with_cap(payload.len() as u64).is_ok());
+
+        let meta_over = target.check_unchanged_with_cap((payload.len() - 1) as u64).unwrap_err();
+        assert_eq!(meta_over.code, ErrorCode::OverLimit);
+        assert!(meta_over.message.contains("capped.bin"), "unexpected message: {}", meta_over.message);
+        assert!(meta_over.message.contains("bytes; the limit is"), "expected metadata pre-check before streaming: {}", meta_over.message);
+
+        let mut exact_stream = std::io::Cursor::new(payload.as_slice());
+        assert_eq!(hash_reader_capped(&mut exact_stream, &file, payload.len() as u64).unwrap(), sha256_hex(&payload));
+
+        let mut overflow_stream = std::io::Cursor::new(payload.as_slice());
+        let stream_over = hash_reader_capped(&mut overflow_stream, &file, (payload.len() - 1) as u64).unwrap_err();
+        assert_eq!(stream_over.code, ErrorCode::OverLimit);
+        assert!(stream_over.message.contains("capped.bin"), "unexpected message: {}", stream_over.message);
+        assert!(stream_over.message.contains("contains more than"), "expected streaming cap error: {}", stream_over.message);
+
+        let mut empty_stream = std::io::Cursor::new(b"".as_slice());
+        assert_eq!(hash_reader_capped(&mut empty_stream, &file, 0).unwrap(), sha256_hex(b""));
+
+        let mut one_byte_stream = std::io::Cursor::new(b"x".as_slice());
+        assert_eq!(hash_reader_capped(&mut one_byte_stream, &file, 0).unwrap_err().code, ErrorCode::OverLimit);
+    }
+
+    /// Guards that rechecking fails when the opened file is deleted or replaced by a directory.
+    #[test]
+    fn recheck_reports_missing_and_non_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gone.bin");
+        std::fs::write(&file, b"present").unwrap();
+        let target = Target::load(&file).unwrap();
+
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(target.check_unchanged().unwrap_err().code, ErrorCode::NotFound);
+
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(target.check_unchanged().unwrap_err().code, ErrorCode::BadInput);
+    }
+
+    /// Streaming reader stub that records requested buffer sizes, injects one `Interrupted` error,
+    /// yields short reads, and can fail with a non-`Interrupted` I/O error.
+    struct ChunkedTestReader {
+        data: Vec<u8>,
+        pos: usize,
+        max_step: usize,
+        interrupted_once: bool,
+        fail_after: Option<usize>,
+        max_requested_buf: usize,
+    }
+
+    impl std::io::Read for ChunkedTestReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.max_requested_buf = self.max_requested_buf.max(buf.len());
+            if self.interrupted_once {
+                self.interrupted_once = false;
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "simulated interrupt"));
+            }
+            if self.fail_after.is_some_and(|limit| self.pos >= limit) {
+                return Err(std::io::Error::other("simulated stream read error"));
+            }
+            let remaining = self.data.len().saturating_sub(self.pos);
+            let n = remaining.min(buf.len()).min(self.max_step);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    /// Guards chunk-bounded reads (`buf.len() <= HASH_CHUNK_BYTES`), `u64::MAX` caps without
+    /// overflow, `Interrupted` retries, non-`Interrupted` I/O errors, and stopping at `cap + 1`.
+    #[test]
+    fn streaming_hash_reads_in_bounded_chunks_retries_interrupts_and_propagates_io_errors() {
+        let payload: Vec<u8> = (0..(HASH_CHUNK_BYTES + 257)).map(|i| ((i * 13) % 251) as u8).collect();
+        let path = Path::new("stream.bin");
+
+        let mut reader = ChunkedTestReader { data: payload.clone(), pos: 0, max_step: 1024, interrupted_once: true, fail_after: None, max_requested_buf: 0 };
+        assert_eq!(hash_reader_capped(&mut reader, path, u64::MAX).unwrap(), sha256_hex(&payload));
+        assert!(reader.max_requested_buf <= HASH_CHUNK_BYTES, "read buffer exceeded chunk cap: {}", reader.max_requested_buf);
+
+        let cap = 2000u64;
+        let mut over = ChunkedTestReader { data: payload.clone(), pos: 0, max_step: 4096, interrupted_once: false, fail_after: None, max_requested_buf: 0 };
+        assert_eq!(hash_reader_capped(&mut over, path, cap).unwrap_err().code, ErrorCode::OverLimit);
+        assert_eq!(over.pos, (cap + 1) as usize, "streaming hash must stop immediately after the one-byte overflow probe");
+
+        let mut broken = ChunkedTestReader { data: payload, pos: 0, max_step: 512, interrupted_once: false, fail_after: Some(512), max_requested_buf: 0 };
+        let err = hash_reader_capped(&mut broken, path, u64::MAX).unwrap_err();
+        assert_eq!(err.code, ErrorCode::FileError);
+        assert!(err.message.contains("stream.bin"), "unexpected message: {}", err.message);
     }
 }

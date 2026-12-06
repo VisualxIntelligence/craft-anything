@@ -17,6 +17,17 @@ pub fn asks_dir(project: &Path) -> PathBuf {
     project.join("checks").join("asks")
 }
 
+/// What a builder's check gets when the build is stopped while it runs.
+pub const STOPPED_ANSWER: &str = "The build was stopped before this check finished, so there is nothing to report.";
+
+/// The mark a run leaves beside a check request it has taken, so `rebuild_check` can tell a
+/// check that is still going from a request no run took; `rebuild_check` removes it. None for an
+/// id that isn't an inbox id (a request's file can carry any `id`): no mark outside the folder.
+pub fn taken_mark(project: &Path, id: &str) -> Option<PathBuf> {
+    let valid = !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    valid.then(|| asks_dir(project).join(format!("{id}.taken")))
+}
+
 /// Projects whose build runs in this process. A builder in this process (an API backend) calls
 /// tools with the engine locked, so its `rebuild_check` could never be answered by this run.
 static BUILDING_HERE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -66,24 +77,53 @@ pub fn summary(checks: &[CheckResult], good_enough: f64) -> String {
     let claims: Vec<_> = checks.iter().flat_map(|c| &c.claims).collect();
     let held = claims.iter().filter(|c| c.passed).count();
     let claims_part = if claims.is_empty() { String::new() } else { format!(", {held} of {} claims hold", claims.len()) };
-    let good = checks.iter().filter(|c| c.good(good_enough)).count();
-    match checks.iter().find_map(|c| c.similarity) {
-        Some(s) => format!("about {s:.0}% like the original{claims_part}"),
-        None if good == checks.len() => format!("all {} checks pass{claims_part}", checks.len()),
-        None => format!("{good} of {} checks pass{claims_part}", checks.len()),
+    let ran: Vec<_> = checks.iter().filter(|c| !c.skipped).collect();
+    let skipped_tests = ran.len() < checks.len();
+    let good = ran.iter().filter(|c| c.good(good_enough)).count();
+    let mut text = match ran.as_slice() {
+        [] if skipped_tests => "no tests ran".into(),
+        [build] if skipped_tests && build.check == CheckResult::BUILD => {
+            // A static site can be ready without running a build command either.
+            if build.passed { build.note.trim_end_matches('.').into() } else { "build check failed".into() }
+        }
+        _ => match ran.iter().find_map(|c| c.similarity) {
+            Some(s) => format!("about {s:.0}% like the original{claims_part}"),
+            None if good == ran.len() => format!("all {} checks pass{claims_part}", ran.len()),
+            None => format!("{good} of {} checks pass{claims_part}", ran.len()),
+        },
+    };
+    if skipped_tests && !ran.is_empty() {
+        text.push_str(" · no tests ran");
     }
+    let unverified: usize = checks.iter().map(|c| c.unknowns.len()).sum();
+    match unverified {
+        0 => {}
+        1 => text.push_str("; 1 comparison remains unverified"),
+        n => text.push_str(&format!("; {n} comparisons remain unverified")),
+    }
+    text
 }
 
 /// What the builder is told about its own check: each result with its likeness and the bar,
 /// what's still unknown (the checks' and its own open questions), where its pictures are, and
 /// whether it would pass.
-pub fn report(checks: &[CheckResult], good_enough: f64, open: &[craft_anything_evidence::Unknown]) -> String {
+pub fn report(checks: &[CheckResult], good_enough: f64, open: &[craft_anything_evidence::Unknown], can_refine: impl Fn(&CheckResult) -> bool) -> String {
     if checks.is_empty() {
         return "There was nothing to check yet.".into();
     }
     let mut lines = Vec::new();
     for c in checks {
-        let mut line = format!("{}: {}", c.check, if c.passed { "passed" } else { "failed" });
+        let outcome = if c.skipped {
+            "not run"
+        } else if c.passed {
+            "passed"
+        } else {
+            "failed"
+        };
+        let mut line = format!("{}: {outcome}", c.check);
+        if !c.good(good_enough) && !can_refine(c) {
+            line.push_str(" (incomplete; another builder turn cannot resolve this)");
+        }
         if let Some(s) = c.similarity {
             line.push_str(&format!(", {s:.0}% alike (needs {:.0}%)", c.good_enough.unwrap_or(good_enough)));
         }
@@ -96,7 +136,10 @@ pub fn report(checks: &[CheckResult], good_enough: f64, open: &[craft_anything_e
     }
     let unknowns: Vec<&str> = checks.iter().flat_map(|c| &c.unknowns).map(String::as_str).collect();
     if !unknowns.is_empty() {
-        lines.push(format!("Not compared, so it can't pass yet: {}. Make those parts exist and render, then check again.", unknowns.join(", ")));
+        lines.push(format!(
+            "Not compared, so it can't pass yet: {}. Compare suitable reference inputs and observed results where possible; keep the rest unverified.",
+            unknowns.join(", ")
+        ));
     }
     if !open.is_empty() {
         let shown: Vec<String> = open.iter().take(8).map(|u| format!("{} ({})", u.question, u.id)).collect();
@@ -111,8 +154,11 @@ pub fn report(checks: &[CheckResult], good_enough: f64, open: &[craft_anything_e
     }
     lines.push(if checks.iter().all(|c| c.good(good_enough)) {
         "This would pass. Finish what you're doing, then reply.".to_string()
-    } else {
+    } else if checks.iter().any(|c| !c.good(good_enough) && can_refine(c)) {
         "Not good enough yet: fix what it lists, build again, and check again with rebuild_check.".to_string()
+    } else {
+        "These checks remain incomplete; another builder turn cannot resolve them. Finish what you're doing and state the unverified comparisons in your reply."
+            .to_string()
     });
     lines.join("\n")
 }
@@ -123,23 +169,42 @@ impl Worker {
         let Some((kind, good_enough)) = self.self_check.clone() else { return Ok(()) };
         let asks = Inbox::new(asks_dir(&ws.root));
         for r in asks.pending() {
+            let mark = taken_mark(&ws.root, &r.id);
+            if let Some(mark) = &mark
+                && let Err(e) = std::fs::write(mark, b"")
+            {
+                log::warn!("couldn't mark the builder's check as taken ({}): {e}", mark.display());
+            }
             let checking = if ws.manifest.target == TargetRef::None {
                 "The builder is checking its work…"
             } else {
                 "The builder is checking its work against the original…"
             };
-            self.step(ws, Step::Build, Status::Building, checking)?;
-            let checked = self.checks_unless_unchanged(ws, kind.as_ref(), SELF_CHECK_ROUND, || {
-                self.run_checks_within(ws, kind.as_ref(), SELF_CHECK_ROUND, Some(SELF_CHECK_LIMIT))
+            // Once taken, every way out answers the request: a stop seen by this step too.
+            let checked = self.step(ws, Step::Build, Status::Building, checking).and_then(|()| {
+                self.checks_unless_unchanged(ws, kind.as_ref(), SELF_CHECK_ROUND, |current| {
+                    self.run_checks_within(current, kind.as_ref(), SELF_CHECK_ROUND, Some(SELF_CHECK_LIMIT))
+                })
             });
             let (text, line) = match checked {
                 Ok(checks) => {
                     let line = format!("The builder checked its work: {}.", summary(&checks, good_enough));
-                    (report(&checks, good_enough, &open_questions(ws)), line)
+                    let kind_checks = kind.checks(ws);
+                    (report(&checks, good_enough, &open_questions(ws), |c| kinds::can_refine(&kind_checks, c)), line)
                 }
-                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                Err(e) if e.code == ErrorCode::Cancelled => {
+                    // A stopped build says so: the builder isn't left waiting on a check that
+                    // nothing runs any more.
+                    let stopped = Answer { text: Some(STOPPED_ANSWER.to_string()), ..Default::default() };
+                    if let Err(a) = asks.answer(&r.id, &stopped) {
+                        log::warn!("couldn't tell the builder its check was stopped: {}", a.message);
+                    }
+                    return Err(e);
+                }
                 Err(e) => (format!("The check couldn't run: {}", e.message), "The builder's check couldn't run.".to_string()),
             };
+            // The mark stays: the asker reads it after its wait, then removes it, so an answer
+            // that lands as the wait ends can't make a taken check look untaken.
             asks.answer(&r.id, &Answer { text: Some(text), ..Default::default() })?;
             self.step(ws, Step::Build, Status::Building, &line)?;
         }
@@ -150,6 +215,10 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn report(checks: &[CheckResult], good_enough: f64, open: &[craft_anything_evidence::Unknown]) -> String {
+        super::report(checks, good_enough, open, |_| true)
+    }
 
     #[test]
     fn the_report_says_what_differs_and_whether_it_would_pass() {
@@ -194,8 +263,49 @@ mod tests {
             unknowns: vec!["/about at 768 px couldn't be compared".into()],
             ..CheckResult::new(CheckResult::WEB_VISUAL, 0, true, "")
         };
-        let r = report(&[blind], 90.0, &[]);
+        let r = report(std::slice::from_ref(&blind), 90.0, &[]);
         assert!(r.contains("Not compared, so it can't pass yet: /about at 768 px") && r.contains("Not good enough yet"), "an unknown never passes: {r}");
+        assert_eq!(summary(std::slice::from_ref(&blind), 90.0), "about 95% like the original; 1 comparison remains unverified");
+        let unknowns = CheckResult { unknowns: vec!["first".into(), "second".into()], ..CheckResult::new("mechanics", 1, true, "readable") };
+        assert_eq!(summary(&[unknowns], 90.0), "0 of 1 checks pass; 2 comparisons remain unverified");
+    }
+
+    #[test]
+    fn skip_label_comes_from_saved_status_and_keeps_unverified_comparisons() {
+        let mut stored = serde_json::to_value(CheckResult::new(kinds::own::OwnTestsCheck::ID, 1, true, "No tests ran in an old record.")).unwrap();
+        let old: CheckResult = serde_json::from_value(stored.clone()).unwrap();
+        assert!(summary(&[old], 90.0).contains("checks pass"), "a record without skip metadata keeps its recorded pass");
+
+        stored["skipped"] = serde_json::json!(true);
+        stored["unknowns"] = serde_json::json!(["The result could not be compared."]);
+        stored["note"] = serde_json::json!("No runnable suite was found.");
+        let skipped: CheckResult = serde_json::from_value(stored).unwrap();
+        let summary = summary(std::slice::from_ref(&skipped), 90.0);
+        assert!(summary.contains("no tests ran") && summary.contains("1 comparison remains unverified"), "{summary}");
+        let detail = report(&[skipped], 90.0, &[]);
+        assert!(detail.contains("own-tests: not run") && detail.contains("No runnable suite was found."), "{detail}");
+    }
+
+    #[test]
+    fn an_unavailable_mechanics_oracle_does_not_ask_the_builder_to_retry() {
+        let c = CheckResult {
+            unknowns: vec!["Mechanics behavior has not been measured.".into()],
+            ..CheckResult::new("mechanics", 0, true, "The sheet is readable; behavior is unverified.")
+        };
+        let kind_checks: Vec<Box<dyn Check>> = vec![Box::new(MechanicsCheck), Box::new(BuildCheck)];
+        let text = super::report(std::slice::from_ref(&c), 90.0, &[], |r| kinds::can_refine(&kind_checks, r));
+        assert!(text.contains("another builder turn cannot resolve"), "{text}");
+        assert!(!text.contains("fix what it lists"), "{text}");
+        assert!(!text.contains("This would pass"), "uncertainty remains: {text}");
+        let failed = CheckResult::new("build", 0, false, "Build failed.");
+        let text = super::report(&[c, failed], 90.0, &[], |r| kinds::can_refine(&kind_checks, r));
+        assert!(text.ends_with("check again with rebuild_check."), "a refinable failure still needs work: {text}");
+        assert!(
+            text.contains("mechanics: passed (incomplete; another builder turn cannot resolve this)"),
+            "a mixed report identifies the unrefinable comparison: {text}"
+        );
+        assert!(text.contains("build: failed") && text.contains("Build failed."), "the actionable failure remains clear: {text}");
+        assert!(kinds::can_refine(&kind_checks, &CheckResult::new("plugin-check", 0, false, "failed")));
     }
 
     #[test]

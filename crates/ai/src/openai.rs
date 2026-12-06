@@ -38,14 +38,18 @@ pub fn is_opencode_go(base: &str) -> bool {
     https_host_path(base).is_some_and(|(host, path)| host.eq_ignore_ascii_case("opencode.ai") && (path == "inference/go" || path.starts_with("inference/go/")))
 }
 
-/// An https address's host (without user or port) and path; `None` for any other scheme.
+/// An https address's host (without user or port) and path; `None` for any other scheme. The host
+/// ends where an HTTP client's does (`/`, `?`, `#` or `\`), so an `@` after any of them can't
+/// make another host look like it: a key picked by host goes only where the request goes.
 pub(crate) fn https_host_path(base: &str) -> Option<(&str, &str)> {
     let base = base.trim().trim_end_matches('/');
     let (scheme, rest) = base.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("https") {
         return None;
     }
-    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let (host, tail) = (rest.get(..end).unwrap_or(rest), rest.get(end..).unwrap_or(""));
+    let path = tail.strip_prefix('/').unwrap_or("").split(['?', '#']).next().unwrap_or("");
     let host = host.rsplit('@').next().unwrap_or(host).split(':').next().unwrap_or(host);
     Some((host, path))
 }
@@ -56,6 +60,8 @@ pub const LOCAL_SERVERS: &[(&str, &str)] = &[
     ("LM Studio", "http://127.0.0.1:1234/v1"),
     ("llama.cpp server", "http://127.0.0.1:8080/v1"),
     ("vLLM", "http://127.0.0.1:8000/v1"),
+    // Lemonade serves its OpenAI-compatible API under `/api/v1`, not `/v1` (#2462).
+    ("Lemonade", "http://127.0.0.1:13305/api/v1"),
 ];
 
 #[derive(Debug, Clone)]
@@ -75,12 +81,74 @@ pub struct OpenAi {
     /// The AI's own limit on one streamed answer (a slow local model can need hours); none uses
     /// the defaults.
     pub stream_limit: Option<std::time::Duration>,
+    /// Asked for its context window (see [`crate::window`]): OpenRouter and OpenAI-compatible
+    /// services are; OpenAI's and Gemini's own model lists don't say one, so they aren't.
+    pub asks_window: bool,
     /// The longest answer to ask for, once OpenRouter has said the key can't afford more (#1213).
     pub answer_cap: Option<u64>,
+    /// Send the request's effort as the reasoning level: only once the person chose one, since
+    /// a model that doesn't reason may refuse the field (#1813).
+    pub sends_effort: bool,
+    /// A server on this computer or its network, asked for its window in its own ways too; any
+    /// other is asked only through its model list.
+    pub on_this_network: bool,
 }
 
 /// An answer cap smaller than this would cut a builder's file writes short: such a refusal stays one.
 const MIN_AFFORDABLE_ANSWER: u64 = 4096;
+
+/// OpenRouter answers a key that isn't its own (one from the model's maker, such as Kimi's) with
+/// 401 "Missing Authentication header", so say which key it takes (#1506).
+const OPENROUTER_KEY_HELP: &str = "OpenRouter takes its own key, which starts with sk-or- (make one at openrouter.ai/keys). A key from the model's maker, such as Kimi's own site, doesn't work here. Replace it in Settings → AI.";
+
+#[derive(Default)]
+pub(crate) struct ModelCatalog {
+    pub(crate) ids: Vec<String>,
+    /// What the list says about each id, in the same order.
+    pub(crate) models: Vec<ListedModel>,
+    pub(crate) rapid_mlx: bool,
+}
+
+/// One model a service lists, with what its entry says about price, tool calls and context.
+/// OpenRouter's list says all three; most servers say none, and then nothing is assumed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ListedModel {
+    pub id: String,
+    /// Asking it costs nothing: its prompt and answer prices are both zero, or (with no prices
+    /// listed) its id ends in OpenRouter's `:free`. Free models have their own request limits.
+    #[serde(default)]
+    pub free: bool,
+    /// Whether it takes tool calls, when its entry lists its parameters; `None`: not said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<bool>,
+    /// Its context window in tokens, when listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u64>,
+}
+
+impl ListedModel {
+    /// An id whose entry said nothing more.
+    pub fn plain(id: String) -> Self {
+        Self { id, ..Self::default() }
+    }
+
+    /// Read one list entry: OpenRouter's `pricing` (prices as decimal text), `supported_parameters`
+    /// and `context_length`.
+    fn from_entry(id: &str, m: &Value) -> Self {
+        let price = |k: &str| {
+            let v = m.get("pricing")?.get(k)?;
+            v.as_str().and_then(|s| s.trim().parse::<f64>().ok()).or_else(|| v.as_f64())
+        };
+        let free = match (price("prompt"), price("completion")) {
+            (Some(p), Some(c)) => p == 0.0 && c == 0.0,
+            // A price missing or unreadable says nothing; the id's suffix is OpenRouter's own mark.
+            _ => m.get("pricing").is_none() && id.ends_with(":free"),
+        };
+        let tools = m.get("supported_parameters").and_then(Value::as_array).map(|p| p.iter().any(|v| v.as_str() == Some("tools")));
+        let context_length = m.get("context_length").and_then(Value::as_u64).filter(|n| *n > 0);
+        Self { id: id.to_string(), free, tools, context_length }
+    }
+}
 
 impl OpenAi {
     pub fn official(base: Option<&str>, key: String, model: &str) -> Self {
@@ -91,6 +159,7 @@ impl OpenAi {
         let mut o = Self::compatible("OpenRouter", base.unwrap_or(OPENROUTER_BASE), Some(key), if model.is_empty() { OPENROUTER_DEFAULT_MODEL } else { model });
         o.extra_headers = vec![("HTTP-Referer", APP_REFERER.to_string()), ("X-Title", APP_TITLE.to_string())];
         o.openrouter = true;
+        o.asks_window = true;
         o
     }
 
@@ -111,11 +180,20 @@ impl OpenAi {
             openrouter: false,
             stream_limit: None,
             answer_cap: None,
+            sends_effort: false,
+            asks_window: false,
+            on_this_network: false,
         }
     }
 
     fn url(&self, path: &str) -> String {
         format!("{}/{path}", self.base_url)
+    }
+
+    /// A rejected key gets OpenRouter's own fix; any other error is left as it is.
+    fn explain_key(&self, e: ToolError) -> ToolError {
+        let status = e.details.as_ref().and_then(|d| d.get("status")).and_then(Value::as_u64);
+        if self.openrouter && status == Some(401) { e.with_remediation(OPENROUTER_KEY_HELP) } else { e }
     }
 
     pub fn headers(&self) -> Vec<(&'static str, String)> {
@@ -167,6 +245,14 @@ impl OpenAi {
         if let (Some(cap), Some(o)) = (self.answer_cap, body.as_object_mut()) {
             o.insert("max_tokens".into(), json!(cap));
         }
+        if let (true, Some(o)) = (self.sends_effort, body.as_object_mut()) {
+            // OpenRouter's own field, which it maps to each provider's.
+            if self.openrouter {
+                o.insert("reasoning".into(), json!({"effort": req.effort.as_str()}));
+            } else {
+                o.insert("reasoning_effort".into(), json!(req.effort.as_str()));
+            }
+        }
         if !self.react
             && !req.tools.is_empty()
             && let Some(o) = body.as_object_mut()
@@ -188,30 +274,96 @@ impl OpenAi {
         body
     }
 
+    /// The models the server says are loaded now, read at the root of a `…/v1` address: Ollama's
+    /// `/api/ps` (Ollama and FastFlowLM answer it), else LM Studio's `/api/v0/models`, whose
+    /// entries say `state: "loaded"` (embedding models left out). Empty when the address doesn't
+    /// end in `/v1`, or the server answers neither: `/models` may list every model a server has
+    /// downloaded or can download, and asking for another loads or downloads it (#1434).
+    pub fn loaded_models(&self, timeout: std::time::Duration) -> Vec<String> {
+        let Some(root) = self.base_url.strip_suffix("/v1") else { return Vec::new() };
+        let agent = http::quick_agent(timeout);
+        let get = |path: &str| {
+            let deadline = std::time::Instant::now() + timeout;
+            http::get_json(&agent, &self.label, &format!("{root}{path}"), &self.headers(), deadline).ok()
+        };
+        let ids = |entries: Vec<&Value>, keys: &[&str]| {
+            let mut out: Vec<String> = Vec::new();
+            for m in entries {
+                let id = keys.iter().find_map(|k| m.get(*k)).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                if let Some(id) = id
+                    && !out.iter().any(|seen| seen == id)
+                {
+                    out.push(id.to_string());
+                }
+            }
+            out
+        };
+        let running =
+            get("/api/ps").map(|v| ids(v.get("models").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default(), &["model", "name"]));
+        if let Some(found) = running.filter(|r| !r.is_empty()) {
+            return found;
+        }
+        let Some(v) = get("/api/v0/models") else { return Vec::new() };
+        let loaded = v
+            .get("data")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter(|m| m.get("state").and_then(Value::as_str) == Some("loaded"))
+                    .filter(|m| m.get("type").and_then(Value::as_str) != Some("embeddings"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        ids(loaded, &["id"])
+    }
+
     /// Model ids from `GET /models`.
     pub fn list_models(&self, timeout: std::time::Duration) -> Result<Vec<String>, ToolError> {
-        let agent = http::quick_agent(timeout);
-        let v = http::get_json(&agent, &self.label, &self.url("models"), &self.headers())?;
+        self.list_models_within(timeout, timeout)
+    }
+
+    /// Like [`OpenAi::list_models`], with its own limit for reaching the server (`connect`) and for
+    /// its answer (`wait`): a server still starting or loading a model is reached at once but may
+    /// take a while to answer, and an address nothing listens at shouldn't hold the person as long.
+    pub fn list_models_within(&self, connect: std::time::Duration, wait: std::time::Duration) -> Result<Vec<String>, ToolError> {
+        self.model_catalog(connect, wait).map(|catalog| catalog.ids)
+    }
+
+    /// [`OpenAi::list_models`] with what each entry says about price, tool calls and context.
+    pub fn list_model_details(&self, timeout: std::time::Duration) -> Result<Vec<ListedModel>, ToolError> {
+        self.model_catalog(timeout, timeout).map(|catalog| catalog.models)
+    }
+
+    pub(crate) fn model_catalog(&self, connect: std::time::Duration, wait: std::time::Duration) -> Result<ModelCatalog, ToolError> {
+        let agent = http::agent(connect, wait, wait);
+        let deadline = std::time::Instant::now() + wait;
+        let v = http::get_json(&agent, &self.label, &self.url("models"), &self.headers(), deadline).map_err(|e| self.explain_key(e))?;
         let arr = v.get("data").or_else(|| v.get("models")).and_then(Value::as_array).cloned().unwrap_or_default();
         // A catalogue may list a model only for another API (Responses, Messages): such an entry
         // would fail on a chat-completions client, so skip it when the entry says which APIs it
-        // serves. Empty and repeated ids are dropped too.
-        let mut out: Vec<String> = Vec::new();
+        // serves (a null "api" says nothing). A catalogue that names the API as text ("chat") lists chat models. Empty and
+        // repeated ids are dropped too, and so are ids with control characters.
+        let mut catalog = ModelCatalog::default();
         for m in arr {
-            if m.get("api").is_some_and(|a| a.get("chat-completions").is_none()) {
+            if m.get("api")
+                .filter(|a| !a.is_null())
+                .is_some_and(|a| if let Some(api) = a.as_str() { api != "chat" } else { a.get("chat-completions").is_none() })
+            {
                 continue;
             }
-            let Some(id) = m.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else { continue };
-            if !out.iter().any(|seen| seen == id) {
-                out.push(id.to_string());
+            let Some(id) = m.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && !s.chars().any(char::is_control)) else { continue };
+            catalog.rapid_mlx |= m.get("owned_by").and_then(Value::as_str) == Some("rapid-mlx");
+            if !catalog.ids.iter().any(|seen| seen == id) {
+                catalog.ids.push(id.to_string());
+                catalog.models.push(ListedModel::from_entry(id, &m));
             }
         }
-        Ok(out)
+        Ok(catalog)
     }
 
     fn stream_once(&self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
         let agent = http::stream_agent(self.stream_limit);
-        let reader = http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &self.body(req))?;
+        let reader = http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &self.body(req)).map_err(|e| self.explain_key(e))?;
         let mut st = ChatStream::default();
         http::parse_sse(reader, |ev| {
             stop.check()?;
@@ -260,6 +412,14 @@ impl ChatModel for OpenAi {
     fn model(&self) -> String {
         self.model.clone()
     }
+
+    fn context_window(&self) -> Option<crate::window::Window> {
+        if !self.asks_window {
+            return None;
+        }
+        let server = crate::window::Server { base: &self.base_url, model: &self.model };
+        crate::window::read_from_server(&server, &self.headers(), self.on_this_network)
+    }
 }
 
 impl OpenAi {
@@ -277,6 +437,9 @@ pub fn messages_json(m: &Msg, react: bool) -> Vec<Value> {
         Speaker::User => {
             let mut out = Vec::new();
             let mut text = String::new();
+            // With a picture the message's content becomes a list of parts, in order; without
+            // one it stays a plain string, as every server takes.
+            let mut parts: Vec<Value> = Vec::new();
             for b in &m.blocks {
                 match b {
                     Block::Text { text: t } => text.push_str(t),
@@ -288,11 +451,25 @@ pub fn messages_json(m: &Msg, react: bool) -> Vec<Value> {
                             out.push(json!({"role": "tool", "tool_call_id": tool_use_id, "content": content}));
                         }
                     }
+                    Block::Image { data, name, .. } if data.is_empty() => text.push_str(&Block::image_note(name)),
+                    Block::Image { media_type, data, .. } => {
+                        if !text.is_empty() {
+                            parts.push(json!({"type": "text", "text": std::mem::take(&mut text)}));
+                        }
+                        parts.push(json!({"type": "image_url", "image_url": {"url": format!("data:{media_type};base64,{data}")}}));
+                    }
                     _ => {}
                 }
             }
-            if !text.is_empty() {
-                out.push(json!({"role": "user", "content": text}));
+            if parts.is_empty() {
+                if !text.is_empty() {
+                    out.push(json!({"role": "user", "content": text}));
+                }
+            } else {
+                if !text.is_empty() {
+                    parts.push(json!({"type": "text", "text": text}));
+                }
+                out.push(json!({"role": "user", "content": parts}));
             }
             out
         }
@@ -386,9 +563,8 @@ impl ChatStream {
             let msg = err.get("message").and_then(Value::as_str).unwrap_or("unknown error");
             let provider = err.get("code").and_then(Value::as_str).or_else(|| err.get("type").and_then(Value::as_str));
             let status = err.get("code").and_then(Value::as_u64);
-            return Err(
-                ToolError::new(ErrorCode::ProgramFailed, format!("Stream error: {msg}")).with_details(json!({"provider_error": provider, "status": status}))
-            );
+            return Err(ToolError::new(ErrorCode::ProgramFailed, format!("Stream error: {msg}"))
+                .with_details(json!({"provider_error": provider, "status": status, "request_too_large": http::request_too_large(msg)})));
         }
         if let Some(m) = v.get("model").and_then(Value::as_str) {
             self.model = m.to_string();
@@ -1299,6 +1475,17 @@ mod tests {
         let other = OpenAi::compatible("Ollama", "http://127.0.0.1:11434/v1", None, "llama3");
         assert!(other.body(&with_tools).get("provider").is_none(), "only OpenRouter knows `provider`");
         assert_eq!(router.body(&with_tools)["tool_choice"], "auto");
+    }
+
+    #[test]
+    fn a_key_openrouter_rejects_gets_told_which_key_it_takes() {
+        // What OpenRouter answers a key that isn't its own (checked against the live service).
+        let rejected = || http::status_error("OpenRouter", 401, r#"{"error":{"message":"Missing Authentication header","code":401}}"#);
+        let help = |e: ToolError| e.remediation.unwrap_or_default();
+        let router = OpenAi::openrouter(None, "k".into(), "");
+        assert!(help(router.explain_key(rejected())).contains("sk-or-"));
+        assert!(!help(OpenAi::official(None, "k".into(), "").explain_key(rejected())).contains("sk-or-"));
+        assert!(!help(router.explain_key(http::status_error("OpenRouter", 429, "{}"))).contains("sk-or-"));
     }
 
     #[test]

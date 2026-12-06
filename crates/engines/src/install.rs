@@ -13,6 +13,7 @@
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::fs::write_atomic;
 use craft_anything_platform::process::Cancel;
+use craft_anything_platform::retry;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -115,7 +116,7 @@ pub fn install(
         }
     };
 
-    let dest = store_dir.join(engine_id);
+    let dest = store_dir.join(engine.store_folder());
     let _ = std::fs::remove_dir_all(&dest);
     if let Err(e) = std::fs::rename(&incoming, &dest) {
         let _ = std::fs::remove_dir_all(&incoming);
@@ -231,24 +232,102 @@ pub fn download_to(
     if !url.starts_with("https://") {
         return Err(ToolError::invalid("engine downloads must use https"));
     }
-    let agent = ureq::Agent::config_builder()
+    download_with_agent(url, sink, max_bytes, cancel, progress, &download_config().build().new_agent())
+}
+
+fn download_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    ureq::Agent::config_builder()
+        .https_only(true)
         .http_status_as_error(false)
         .user_agent("CraftAnything-dev")
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .timeout_recv_body(Some(Duration::from_secs(60 * 20)))
-        .build()
-        .new_agent();
-    let resp = agent.get(url).call().map_err(|e| {
-        let code = if matches!(e, ureq::Error::Timeout(_)) { ErrorCode::TimedOut } else { ErrorCode::EngineMissing };
-        ToolError::new(code, format!("Couldn't download {url}: {e}")).with_remediation("Check your internet connection and try again.")
-    })?;
+        .proxy(ureq::Proxy::try_from_env().or_else(system_proxy))
+}
+
+/// The person's manual proxy in Windows' settings, for when no proxy variable is set: a VPN that
+/// sets only that left Godot and Ghidra downloads timing out (#1827). ureq can read it too, but
+/// only through a feature that would change every client in the app, the AI ones included.
+#[cfg(windows)]
+fn system_proxy() -> Option<ureq::Proxy> {
+    let key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings").ok()?;
+    if key.get_value::<u32, _>("ProxyEnable").ok()? != 1 {
+        return None;
+    }
+    let server: String = key.get_value("ProxyServer").ok()?;
+    // A NO_PROXY the person set replaces Windows' own exceptions, as it does for the variables.
+    let bypass = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .map(|v| v.replace(',', ";"))
+        .or_else(|_| key.get_value::<String, _>("ProxyOverride"))
+        .unwrap_or_default();
+    manual_proxy(&server, &bypass)
+}
+
+#[cfg(not(windows))]
+fn system_proxy() -> Option<ureq::Proxy> {
+    None
+}
+
+/// A proxy from Windows' manual settings: `host:port`, or a list like `http=h:p;https=h:p`, of
+/// which the HTTPS entry is used, else the HTTP one. Anything else (credentials, SOCKS only, no
+/// port) is no proxy. This computer and the `;`-separated `bypass` entries go direct.
+#[cfg(any(windows, test))]
+fn manual_proxy(server: &str, bypass: &str) -> Option<ureq::Proxy> {
+    let entries: Vec<&str> = server.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let addr = if entries.iter().any(|e| e.contains('=')) {
+        let find = |kind: &str| entries.iter().find_map(|e| e.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case(kind)).map(|(_, v)| v.trim()));
+        find("https").or_else(|| find("http"))?
+    } else {
+        entries.first()?
+    };
+    let addr = addr.strip_prefix("http://").unwrap_or(addr).trim_end_matches('/');
+    let (host, port) = addr.rsplit_once(':')?;
+    let bad_host = host.is_empty() || host.contains(['@', '/', '=']) || (host.contains(':') && !host.starts_with('['));
+    if bad_host {
+        return None;
+    }
+    let mut proxy = ureq::Proxy::builder(ureq::ProxyProtocol::Http).host(host).port(port.parse().ok()?);
+    let local = ["localhost", "127.0.0.1", "[::1]"];
+    // shortcut: ureq takes one `*` at the start or the end; a rule like `*github*` or
+    // `10.*.0.1` is skipped, so those hosts go through the proxy. Engine downloads come from public
+    // hosts, so it matters only if one is listed that way; match whole patterns then.
+    let expressible = |e: &&str| !e.trim_start_matches('*').trim_end_matches('*').contains('*') && !(e.len() > 1 && e.starts_with('*') && e.ends_with('*'));
+    let rules = bypass.split(';').map(str::trim).filter(|e| !e.is_empty() && *e != "<local>").filter(expressible);
+    for entry in local.into_iter().chain(rules) {
+        proxy = proxy.no_proxy(entry);
+    }
+    proxy.build().ok()
+}
+
+fn download_with_agent(
+    url: &str,
+    sink: &mut dyn Write,
+    max_bytes: u64,
+    cancel: Option<&Cancel>,
+    progress: &dyn Fn(u64, Option<u64>),
+    agent: &ureq::Agent,
+) -> Result<u64, ToolError> {
+    let resp = agent.get(url).call().map_err(|e| call_error(url, e))?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         return Err(status_error(status, url));
     }
     let total = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok());
-    let mut reader = resp.into_body().into_reader().take(max_bytes + 1);
+    copy_body(&mut resp.into_body().into_reader(), sink, max_bytes, total, cancel, progress)
+}
+
+/// Copy a download's body into `sink`, up to `max_bytes`, checking `cancel` between chunks.
+fn copy_body(
+    body: &mut dyn Read,
+    sink: &mut dyn Write,
+    max_bytes: u64,
+    total: Option<u64>,
+    cancel: Option<&Cancel>,
+    progress: &dyn Fn(u64, Option<u64>),
+) -> Result<u64, ToolError> {
+    let mut reader = body.take(max_bytes + 1);
     let mut got = 0u64;
     let mut chunk = vec![0u8; 256 * 1024];
     progress(0, total);
@@ -256,7 +335,11 @@ pub fn download_to(
         if cancel.is_some_and(|c| c()) {
             return Err(ToolError::cancelled());
         }
-        let n = reader.read(&mut chunk).map_err(|e| ToolError::new(ErrorCode::EngineMissing, format!("The download broke off: {e}")))?;
+        let n = match reader.read(&mut chunk) {
+            // A signal on this computer cut the read short; nothing was lost, so read again.
+            Err(e) if retry::interrupted(&e) => continue,
+            r => r.map_err(|e| ToolError::new(ErrorCode::EngineMissing, format!("The download broke off: {e}")))?,
+        };
         if n == 0 {
             break;
         }
@@ -269,6 +352,24 @@ pub fn download_to(
         progress(got, total);
     }
     Ok(got)
+}
+
+/// A download request that got no answer, and what the person can do about it.
+fn call_error(url: &str, e: ureq::Error) -> ToolError {
+    match &e {
+        // This error contains the redirect URI, which can carry a signed query or credentials.
+        ureq::Error::RequireHttpsOnly(_) => ToolError::new(ErrorCode::EngineMissing, "The engine download redirected to HTTP and was refused.")
+            .with_remediation("The download source must keep every redirect on HTTPS."),
+        // A signal on this computer (a child process ending elsewhere) says nothing about the connection.
+        ureq::Error::Io(io) if retry::interrupted(io) => {
+            ToolError::new(ErrorCode::ProgramFailed, format!("The download of {url} was interrupted on this computer: {e}"))
+                .with_remediation("Try again: the server and your connection weren't the problem.")
+        }
+        _ => {
+            let code = if matches!(e, ureq::Error::Timeout(_)) { ErrorCode::TimedOut } else { ErrorCode::EngineMissing };
+            ToolError::new(code, format!("Couldn't download {url}: {e}")).with_remediation("Check your internet connection and try again.")
+        }
+    }
 }
 
 /// A download that answered `status`, and what the person can do about it. A busy or failing
@@ -396,6 +497,9 @@ fn unpack_tar(data: &[u8], dest: &Path, strip_prefix: Option<&str>, cancel: Opti
         let (code, message) = match reason {
             StopReason::GnuMetadataTooLong => (ErrorCode::OverLimit, "A GNU tar name or link exceeds the supported limit; the archive was not unpacked."),
             StopReason::GnuMetadataTruncated => (ErrorCode::GarbledOutput, "The tar archive ends inside a GNU name or link record; it was not unpacked."),
+            StopReason::GlobalNameBudget => {
+                (ErrorCode::OverLimit, "The tar archive's inherited PAX names exceed the retained-name limit; it was not unpacked.")
+            }
         };
         return Err(ToolError::new(code, message).with_remediation("Use a complete archive with supported member names, or install this engine by hand."));
     }
@@ -459,6 +563,24 @@ fn set_executable(_path: &Path) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_pax_name_copy_limit_refuses_installation_before_writes() {
+        use craft_anything_testkit::firmware as fx;
+        let global = format!("4107 path={}\n", "n".repeat(4096));
+        assert_eq!(global.len(), 4107);
+        let mut entries = vec![("pkg/bin/tool", b'0', b"replacement".as_slice(), ""), ("global", b'g', global.as_bytes(), "")];
+        entries.extend(std::iter::repeat_n(("ignored", b'0', b"".as_slice(), ""), 16_385));
+        let data = fx::tar_entries(&entries);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("bin")).unwrap();
+        let installed = dir.path().join("bin/tool");
+        std::fs::write(&installed, b"installed").unwrap();
+        let error = unpack_tar(&data, dir.path(), Some("pkg/"), None, &|_| {}).unwrap_err();
+        assert_eq!(error.code, ErrorCode::OverLimit);
+        assert!(error.message.contains("inherited PAX names"));
+        assert_eq!(std::fs::read(installed).unwrap(), b"installed");
+    }
 
     fn assert_gnu_metadata_refused_before_writes(kind: u8, cut_short: bool, expected: ErrorCode) {
         use craft_anything_testkit::firmware as fx;
@@ -538,6 +660,36 @@ mod tests {
             assert!(!advice(s).contains("pinned URL"), "{s}");
         }
         assert_eq!(status_error(504, "https://example.invalid/x").message, "The download server answered 504 for https://example.invalid/x.");
+    }
+
+    #[test]
+    fn a_body_read_cut_short_is_read_again() {
+        // Three bytes, one interrupted read, then three more: as ureq passes it on (review of #2712).
+        struct Cut(u8);
+        impl Read for Cut {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => (&b"abc"[..]).read(buf),
+                    2 => Err(std::io::ErrorKind::Interrupted.into()),
+                    3 => (&b"def"[..]).read(buf),
+                    _ => Ok(0),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let got = copy_body(&mut Cut(0), &mut out, 4096, Some(6), None, &|_, _| {}).unwrap();
+        assert_eq!((got, out.as_slice()), (6, &b"abcdef"[..]));
+    }
+
+    #[test]
+    fn an_interrupted_download_does_not_blame_the_connection() {
+        let url = "https://example.invalid/x";
+        let cut = call_error(url, ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::Interrupted)));
+        assert!(cut.message.contains("interrupted"), "{cut:?}");
+        assert!(!cut.remediation.as_deref().unwrap_or_default().contains("internet connection"), "{cut:?}");
+        let refused = call_error(url, ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)));
+        assert!(refused.remediation.as_deref().unwrap_or_default().contains("internet connection"), "{refused:?}");
     }
 
     /// A real install, only where `CRAFT_ANYTHING_TEST_INSTALL` names an engine (it downloads)
@@ -623,6 +775,64 @@ mod tests {
         // Not a gzip at all.
         let err = unpack(b"not gzip", ArchiveFormat::TarGz, dir.path(), None, None, &|_| {}).unwrap_err();
         assert_eq!(err.code, ErrorCode::GarbledOutput);
+    }
+
+    fn assert_gnu_record_extent_refused(kind: u8, overflow: bool) {
+        use craft_anything_testkit::firmware as fx;
+        let body = b"next\0";
+        let mut tar = fx::tar_entries(&[("pkg/bin/tool", b'0', b"replacement", ""), ("././@LongLink", kind, body, "")]);
+        if overflow {
+            let header = &mut tar[1024..1536];
+            header[124..136].fill(0);
+            header[124] = 0x80;
+            header[128..136].copy_from_slice(&u64::MAX.to_be_bytes());
+            header[148..156].fill(b' ');
+            let checksum: usize = header.iter().map(|byte| usize::from(*byte)).sum();
+            header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+        } else {
+            tar.truncate(1536 + body.len());
+        }
+        let listing = craft_anything_formats::tarcpio::tar(&tar, 100).unwrap();
+        assert_eq!(listing.members.len(), 1);
+        assert!(!listing.complete);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("bin")).unwrap();
+        let installed = dir.path().join("bin/tool");
+        std::fs::write(&installed, b"installed").unwrap();
+        let result = unpack_tar(&tar, dir.path(), Some("pkg/"), None, &|_| {});
+        let retained = std::fs::read(&installed).unwrap();
+        assert!(result.is_err() && retained == b"installed", "{kind:?}, overflow: {overflow}, result: {result:?}, retained: {retained:?}");
+        assert_eq!(result.unwrap_err().code, ErrorCode::GarbledOutput);
+    }
+
+    #[test]
+    fn tar_metadata_padding_guard_refuses_short_long_name_padding() {
+        assert_gnu_record_extent_refused(b'L', false);
+    }
+
+    #[test]
+    fn tar_metadata_padding_guard_refuses_short_long_link_padding() {
+        assert_gnu_record_extent_refused(b'K', false);
+    }
+
+    #[test]
+    fn tar_metadata_padding_guard_refuses_overflowing_long_name_extent() {
+        assert_gnu_record_extent_refused(b'L', true);
+    }
+
+    #[test]
+    fn tar_metadata_padding_guard_refuses_overflowing_long_link_extent() {
+        assert_gnu_record_extent_refused(b'K', true);
+    }
+
+    #[test]
+    fn tar_metadata_padding_guard_keeps_regular_member_compatibility() {
+        use craft_anything_testkit::firmware as fx;
+        let mut tar = fx::tar_entries(&[("pkg/bin/tool", b'0', b"tool", "")]);
+        tar.truncate(512 + 4);
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(unpack_tar(&tar, dir.path(), Some("pkg/"), None, &|_| {}).unwrap(), 1);
+        assert_eq!(std::fs::read(dir.path().join("bin/tool")).unwrap(), b"tool");
     }
 
     #[test]
@@ -733,3 +943,7 @@ mod tests {
         out
     }
 }
+
+#[cfg(test)]
+#[path = "install_download_tests.rs"]
+mod download_tests;

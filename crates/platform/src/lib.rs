@@ -1,18 +1,22 @@
-//! Native platform services for Craft Anything: owned processes, file safety and program lookup.
+//! Native platform services for Craft Anything: owned processes, file safety and program lookup,
+//! plus the placeholder fill ([`text`]) shared by the AI layer and the UI.
 //!
 //! Every external program Craft Anything runs goes through [`process`]: stdin is closed or fed from
 //! bytes we own, every run has wall and idle deadlines, output is capped and drained on threads,
 //! and the whole process group (Unix) or Job Object (Windows) is killed on timeout, cancel or drop.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod behind;
 pub mod cancel;
 pub mod capture;
 pub mod display;
 pub mod fs;
 pub mod process;
+pub mod retry;
 pub mod serve;
 pub mod standin_server;
 pub mod sync;
+pub mod text;
 pub mod which;
 pub mod window;
 

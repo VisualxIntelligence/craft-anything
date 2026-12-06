@@ -6,7 +6,7 @@
 //! dev servers are refused, anything else asks the person (or goes ahead in Auto mode, except
 //! what's never done unasked). Ids follow docs/tool-ids.md.
 
-use super::interaction_tools::{approve, inbox, inside, really_inside, resolve, workspace_of};
+use super::interaction_tools::{CommandShell, approve, approve_in, command_deletes_outside, inbox, inside, really_inside, resolve, workspace_of};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use crate::workspace::Workspace;
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -19,12 +19,20 @@ use std::time::Duration;
 
 /// Largest file one read returns (the rest is paged with offset/limit).
 const MAX_READ: usize = 256 * 1024;
+/// Largest project file a read holds in memory at once (16 MiB); larger files are refused.
+const MAX_READ_FILE: u64 = 16 * 1024 * 1024;
 /// Largest file a write may create.
 const MAX_WRITE: usize = 8 * 1024 * 1024;
 /// Most entries one listing returns.
 const MAX_ENTRIES: usize = 2_000;
 /// Output kept from a command (its tail, where errors are).
 const OUTPUT_TAIL: usize = 24 * 1024;
+/// Folders of build output and dependencies that listings and searches don't go into.
+const SKIP: [&str; 9] = ["node_modules", "target", "vendor", "dist", "build", ".git", "Library", "Temp", "Intermediate"];
+/// Most folder entries one search reads (skipped and failed ones too).
+const MAX_SEARCHED: usize = 20_000;
+/// Longest piece of a matching line a search returns.
+const MATCH_LINE: usize = 300;
 
 pub fn specs() -> Vec<ToolSpec> {
     let spec = |id, title, summary, beginner, effects, schema, run| ToolSpec {
@@ -56,6 +64,15 @@ pub fn specs() -> Vec<ToolSpec> {
             Effects::READ_ONLY,
             schema_of::<ReadParams>,
             build_file_read,
+        ),
+        spec(
+            "build_files_search",
+            "Search project files",
+            "Find text in the project's files (app/ by default, or a folder or file you name): each match's path, its line as build_file_read's offset, and the line itself. Exact, case-sensitive text; build output and dependencies are skipped.",
+            "Finds text in the files being built.",
+            Effects::READ_ONLY,
+            schema_of::<SearchParams>,
+            build_files_search,
         ),
         spec(
             "build_file_write",
@@ -117,6 +134,20 @@ pub struct ReadParams {
     #[serde(default)]
     pub offset: Option<usize>,
     /// How many lines (default: up to 256 KB).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchParams {
+    /// The exact text to find (case-sensitive).
+    pub text: String,
+    /// A folder or file relative to the project (default: the app folder; for a project edited
+    /// in place, the project folder itself).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Most matches to return (default 50, at most 200).
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -207,6 +238,34 @@ fn in_project(ws: &Workspace, rel: &str) -> Result<PathBuf, ToolError> {
     )
 }
 
+/// Resolve `rel` inside `ws`, falling back to `ws.app_dir()` when `rel` is missing at `ws.root`
+/// and doesn't already start with `app/`. Commands via `build_command_run` execute inside `app/`,
+/// so compiler diagnostics report paths relative to `app/` rather than the workspace root.
+fn in_project_or_app(ws: &Workspace, rel: &str, for_write: bool) -> Result<PathBuf, ToolError> {
+    let path = in_project(ws, rel)?;
+    if ws.manifest.app_in_root || path.exists() || rel.starts_with(['/', '\\']) {
+        return Ok(path);
+    }
+    let starts_with_app = inside(&ws.app_dir(), &path) || rel.split(['/', '\\']).find(|c| !c.is_empty() && *c != ".").is_none_or(|first| first == "app");
+    if starts_with_app {
+        return Ok(path);
+    }
+    let Some(app_path) = resolve(&ws.app_dir(), rel).filter(|p| really_inside(&ws.app_dir(), p) && really_inside(&ws.root, p)) else {
+        return Ok(path);
+    };
+    if app_path.exists() {
+        return Ok(app_path);
+    }
+    if for_write {
+        let app_parent_exists = app_path.parent().is_some_and(|parent| parent != ws.app_dir() && parent.is_dir());
+        let root_parent_exists = path.parent().is_some_and(|parent| parent != ws.root && parent.is_dir());
+        if app_parent_exists && !root_parent_exists {
+            return Ok(app_path);
+        }
+    }
+    Ok(path)
+}
+
 fn shown(ws: &Workspace, p: &Path) -> String {
     let root = resolve(&ws.root, ".").unwrap_or_else(|| ws.root.clone());
     let rel = p.strip_prefix(&root).unwrap_or(p);
@@ -221,12 +280,11 @@ fn build_files_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let p: ListParams = parse_params(params)?;
     let ws = workspace(ctx)?;
     let default = if ws.manifest.app_in_root { "." } else { "app" };
-    let root = in_project(&ws, p.path.as_deref().unwrap_or(default))?;
+    let root = in_project_or_app(&ws, p.path.as_deref().unwrap_or(default), false)?;
     // Our records are hidden from a listing of the project, but a listing of one of them (the
     // builder is told to read capture/ and reference/) shows what is in it.
     let listing_own = ws.is_own_record(&root);
     let depth = p.depth.unwrap_or(4).min(8);
-    const SKIP: [&str; 9] = ["node_modules", "target", "vendor", "dist", "build", ".git", "Library", "Temp", "Intermediate"];
     let mut entries = Vec::new();
     let mut stack = vec![(root.clone(), 0usize)];
     let mut truncated = false;
@@ -261,11 +319,133 @@ fn build_files_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     Ok(ToolOutput::Value(json!({"root": shown(&ws, &root), "entries": entries, "truncated": truncated})))
 }
 
+/// Without this a builder searched its project with `native_bytes_find`, which gives byte offsets,
+/// not lines, and reread the same page of a file until it ran out of steps (#2251).
+fn build_files_search(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: SearchParams = parse_params(params)?;
+    if p.text.is_empty() || p.text.contains('\n') {
+        return Err(ToolError::invalid("Give the text to find, on one line."));
+    }
+    let ws = workspace(ctx)?;
+    let default = if ws.manifest.app_in_root { "." } else { "app" };
+    let root = in_project_or_app(&ws, p.path.as_deref().unwrap_or(default), false)?;
+    if !root.exists() {
+        return Err(
+            ToolError::invalid(format!("{} isn't in the project.", shown(&ws, &root))).with_remediation("List the project's files with build_files_list.")
+        );
+    }
+    let searching_own = ws.is_own_record(&root);
+    let limit = p.limit.unwrap_or(50).clamp(1, 200);
+    let mut matches = Vec::new();
+    let mut more = false;
+    let mut left = MAX_SEARCHED;
+    // Folders that couldn't be listed in full: the search didn't see what's in them.
+    let mut unreadable = Vec::new();
+    let mut stack = vec![root.clone()];
+    'walk: while let Some(path) = stack.pop() {
+        if path.is_dir() {
+            // Out of budget: a queued folder isn't opened, only said to be unsearched.
+            if left == 0 {
+                more = true;
+                continue;
+            }
+            let Ok(dir) = std::fs::read_dir(&path) else {
+                unreadable.push(shown(&ws, &path));
+                continue;
+            };
+            let (mut items, failed, cut) = take_entries(dir, &mut left);
+            if failed {
+                unreadable.push(shown(&ws, &path));
+            }
+            more |= cut;
+            // Popped from the end, so reversed to search in name order (a cut folder keeps the
+            // entries the system listed first).
+            items.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
+            for e in items {
+                let name = e.file_name();
+                // A link is never followed: it may lead out of the project.
+                let skip = e.file_type().map_or(true, |t| t.is_symlink() || (t.is_dir() && SKIP.contains(&name.to_string_lossy().as_ref())));
+                if !skip && (searching_own || !ws.is_own_record(&e.path())) {
+                    stack.push(e.path());
+                }
+            }
+            continue;
+        }
+        // Too big for a builder to read, or binary: not text it can edit.
+        let Ok(bytes) = craft_anything_platform::fs::read_file_capped(&path, MAX_READ_FILE) else { continue };
+        if bytes.iter().take(8000).any(|b| *b == 0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        for (offset, line) in text.lines().enumerate().filter(|(_, l)| l.contains(&p.text)) {
+            if matches.len() == limit {
+                more = true;
+                break 'walk;
+            }
+            let line = line.trim();
+            let at = line.find(&p.text).unwrap_or(0);
+            // A minified file's line can be huge: show the part around the match.
+            let start = line.floor_char_boundary(at.saturating_sub(MATCH_LINE / 2));
+            let shown_line = line.get(start..line.floor_char_boundary(start + MATCH_LINE)).unwrap_or(line);
+            matches.push(json!({"path": shown(&ws, &path), "offset": offset, "text": shown_line}));
+        }
+    }
+    let mut v = json!({"root": shown(&ws, &root), "matches": matches, "more": more});
+    if !unreadable.is_empty() {
+        v["unreadable"] = json!(unreadable);
+    }
+    Ok(ToolOutput::Value(v))
+}
+
+/// Take a folder's entries while `left` allows, each read (a failed one too) counting against it.
+/// Returns them, whether any read failed, and whether entries were left unread.
+fn take_entries<T>(mut entries: impl Iterator<Item = std::io::Result<T>>, left: &mut usize) -> (Vec<T>, bool, bool) {
+    let (mut taken, mut failed) = (Vec::new(), false);
+    loop {
+        if *left == 0 {
+            // One more read says whether there was more.
+            return match entries.next() {
+                Some(e) => (taken, failed || e.is_err(), true),
+                None => (taken, failed, false),
+            };
+        }
+        let Some(e) = entries.next() else { return (taken, failed, false) };
+        *left -= 1;
+        match e {
+            Ok(e) => taken.push(e),
+            Err(_) => failed = true,
+        }
+    }
+}
+
+/// Read a project file a builder can hold in memory, with a plain error for one over the cap.
+fn read_file_for_builder(path: &Path, shown: &str) -> Result<Vec<u8>, ToolError> {
+    capped_for_builder(path, shown, "read", "Read a smaller file, or use a build command to print the part you need.")
+}
+
+/// Read a project file as text for an edit, refusing one over the same cap before it is loaded.
+fn read_text_for_edit(path: &Path, shown: &str) -> Result<String, ToolError> {
+    let bytes = capped_for_builder(path, shown, "edit", "Edit a smaller file, or use a build command to change it.")?;
+    String::from_utf8(bytes).map_err(|e| ToolError::io(path.display(), std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+}
+
+/// Read a whole project file with the builder's memory cap, so no path loads an oversized file.
+fn capped_for_builder(path: &Path, shown: &str, action: &str, remedy: &str) -> Result<Vec<u8>, ToolError> {
+    craft_anything_platform::fs::read_file_capped(path, MAX_READ_FILE).map_err(|e| {
+        if e.code == ErrorCode::OverLimit {
+            ToolError::new(ErrorCode::OverLimit, format!("{shown} is larger than the {} MB a builder can {action} at once.", MAX_READ_FILE / (1024 * 1024)))
+                .with_remediation(remedy)
+        } else {
+            e
+        }
+    })
+}
+
 fn build_file_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ReadParams = parse_params(params)?;
     let ws = workspace(ctx)?;
-    let path = in_project(&ws, &p.path)?;
-    let bytes = std::fs::read(&path).map_err(|e| ToolError::io(path.display(), e))?;
+    let path = in_project_or_app(&ws, &p.path, false)?;
+    let bytes = read_file_for_builder(&path, &p.path)?;
     if bytes.iter().take(8000).any(|b| *b == 0) {
         return Err(ToolError::invalid(format!("{} is a binary file.", p.path)).with_remediation("Read text files; look at pictures with your own viewer."));
     }
@@ -286,7 +466,7 @@ fn build_file_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
         out.push('\n');
         n += 1;
     }
-    let mut v = json!({"path": p.path, "offset": start, "lines": n, "total_lines": lines.len(), "more": start + n < lines.len(), "text": out});
+    let mut v = json!({"path": shown(&ws, &path), "offset": start, "lines": n, "total_lines": lines.len(), "more": start + n < lines.len(), "text": out});
     if cut {
         v["note"] = json!(format!("Line {} is longer than {} KiB, so only its start is shown.", start + 1, MAX_READ / 1024));
     }
@@ -307,7 +487,7 @@ fn write_checked(ctx: &mut Ctx<'_>, path: &Path, content: &str) -> Result<(), To
 fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: WriteParams = parse_params(params)?;
     let ws = workspace(ctx)?;
-    let path = in_project(&ws, &p.path)?;
+    let path = in_project_or_app(&ws, &p.path, true)?;
     write_checked(ctx, &path, &p.content)?;
     let mut out = json!({"written": shown(&ws, &path), "bytes": p.content.len()});
     // A model that leaves out `app/` would otherwise build beside the app, where no check looks.
@@ -320,8 +500,8 @@ fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
 fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: EditParams = parse_params(params)?;
     let ws = workspace(ctx)?;
-    let path = in_project(&ws, &p.path)?;
-    let text = std::fs::read_to_string(&path).map_err(|e| ToolError::io(path.display(), e))?;
+    let path = in_project_or_app(&ws, &p.path, false)?;
+    let text = read_text_for_edit(&path, &p.path)?;
     let count = if p.old_text.is_empty() { 0 } else { text.matches(p.old_text.as_str()).count() };
     let new = match (count, p.replace_all) {
         (0, _) => return Err(ToolError::invalid(format!("old_text isn't in {}.", p.path)).with_remediation("Read the file again and copy the text exactly.")),
@@ -338,15 +518,24 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
 fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: CommandParams = parse_params(params)?;
     let ws = workspace(ctx)?;
-    approve(ctx, "Bash", &json!({"command": p.command}))?.map_err(refused)?;
     let app = ws.app_dir();
     std::fs::create_dir_all(&app).map_err(|e| ToolError::io(app.display(), e))?;
+    // Asked under the name of the shell that runs it, so a command cmd reads differently isn't
+    // judged as Bash would read it. Commands run in app/, so the approval and recheck resolve
+    // paths from there too.
+    let shell = CommandShell::for_build_commands();
+    let deletes_before = command_deletes_outside(&p.command, &ws, &app);
+    approve_in(ctx, shell.approval_name(), &json!({"command": p.command}), &app)?.map_err(refused)?;
+    if !deletes_before && command_deletes_outside(&p.command, &ws, &app) {
+        return Err(ToolError::invalid("This command's delete now reaches outside the project; check the path and run it again."));
+    }
     let inner = app.join("app");
     let had_inner = inner.is_dir();
-    let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
+    // The same value the approval was asked under: Unknown never comes from here.
+    let (program, flag) = if shell == CommandShell::Cmd { ("cmd", "/C") } else { ("sh", "-c") };
     let cancel = ctx.cancel.clone();
     ctx.report(None, format!("Running {}", p.command.chars().take(120).collect::<String>()));
-    let out = Process::new(shell)
+    let out = Process::new(program)
         .args([flag, p.command.as_str()])
         .cwd(&app)
         .timeout(Duration::from_secs(p.timeout_secs.unwrap_or(600).clamp(1, 7200)))
@@ -405,6 +594,41 @@ mod tests {
         e.call(id, p, CallOptions::new(Caller::Mcp).with_consent(Consent::Granted)).map(|o| o.to_json()["result"].clone())
     }
 
+    /// A search's folder reads stop at its entry budget, failed reads included.
+    #[test]
+    fn a_folder_listing_stops_reading_at_the_budget() {
+        let reads = std::cell::Cell::new(0);
+        let entries = std::iter::repeat_with(|| {
+            reads.set(reads.get() + 1);
+            Err::<(), _>(std::io::Error::other("unreadable"))
+        });
+        let mut left = 5;
+        let (taken, failed, cut) = take_entries(entries.take(100_000), &mut left);
+        assert!(taken.is_empty() && failed && cut && left == 0);
+        assert!(reads.get() < 10, "{} reads for a budget of 5", reads.get());
+    }
+
+    /// #2251: a builder that can only find byte offsets rereads the same page until it runs out
+    /// of steps. A search gives the line, and reading at it shows the match.
+    #[test]
+    fn a_search_finds_the_line_a_read_then_opens() {
+        let (_d, ws, e) = building();
+        let body: String =
+            (0..500).map(|i| if i == 420 { "ipcMain.handle('form-popup:set-db', setDb);\n".to_string() } else { format!("// line {i}\n") }).collect();
+        call(&e, "build_file_write", json!({"path": "app/electron/main.cjs", "content": body})).unwrap();
+        std::fs::create_dir_all(ws.app_dir().join("node_modules/dep")).unwrap();
+        std::fs::write(ws.app_dir().join("node_modules/dep/index.js"), "form-popup:set-db").unwrap();
+        let found = call(&e, "build_files_search", json!({"text": "form-popup:set-db"})).unwrap();
+        let m = found["matches"].as_array().unwrap();
+        assert_eq!(m.len(), 1, "dependencies aren't searched: {found}");
+        assert_eq!(m[0]["path"], "app/electron/main.cjs");
+        let page = call(&e, "build_file_read", json!({"path": m[0]["path"], "offset": m[0]["offset"], "limit": 1})).unwrap();
+        assert!(page["text"].as_str().unwrap().contains("form-popup:set-db"), "{page}");
+        let capped = call(&e, "build_files_search", json!({"text": "// line", "limit": 3})).unwrap();
+        assert!(capped["matches"].as_array().unwrap().len() == 3 && capped["more"] == true, "{capped}");
+        assert!(call(&e, "build_files_search", json!({"text": "x", "path": "app/missing"})).is_err());
+    }
+
     #[test]
     fn a_builder_reads_writes_and_edits_inside_its_project() {
         let (_d, ws, e) = building();
@@ -423,6 +647,57 @@ mod tests {
         assert!(call(&e, "build_file_edit", json!({"path": "app/src/main.rs", "old_text": "nope", "new_text": "x"})).is_err());
         assert!(call(&e, "build_file_read", json!({"path": "../../etc/passwd"})).is_err());
         assert!(call(&e, "build_file_write", json!({"path": "../outside.txt", "content": "x"})).is_err());
+    }
+
+    /// A project file over the read cap is refused instead of being read whole; a file exactly at
+    /// the cap still reads, with only its first page returned.
+    #[test]
+    fn a_file_over_the_read_cap_is_refused() {
+        let (_d, ws, e) = building();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        let cap = MAX_READ_FILE as usize;
+        std::fs::write(ws.app_dir().join("over-cap.txt"), "a".repeat(cap + 1)).unwrap();
+        let err = call(&e, "build_file_read", json!({"path": "app/over-cap.txt"})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::OverLimit);
+        assert!(err.message.contains("16 MB"), "{err:?}");
+        std::fs::write(ws.app_dir().join("at-cap.txt"), "a".repeat(cap)).unwrap();
+        let ok = call(&e, "build_file_read", json!({"path": "app/at-cap.txt"})).unwrap();
+        assert_eq!((ok["lines"].as_u64(), ok["text"].as_str().map(str::len)), (Some(1), Some(MAX_READ + 1)));
+    }
+
+    /// An edit refuses a project file over the 16 MiB cap before reading it, and changes nothing.
+    #[test]
+    fn a_file_over_the_edit_cap_is_refused_and_left_unchanged() {
+        let (_d, ws, e) = building();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        let original = format!("old{}", "a".repeat(MAX_READ_FILE as usize));
+        let path = ws.app_dir().join("over-cap.txt");
+        std::fs::write(&path, &original).unwrap();
+        let err = call(&e, "build_file_edit", json!({"path": "app/over-cap.txt", "old_text": "old", "new_text": "new"})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::OverLimit);
+        assert!(err.message.contains("16 MB"), "{err:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes(), "a refused edit must not change the file");
+    }
+
+    /// A file exactly at the edit cap still reads, and an edit that fits the write cap is saved.
+    #[test]
+    fn a_file_at_the_edit_cap_can_be_edited() {
+        let (_d, ws, e) = building();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        let cap = MAX_READ_FILE as usize;
+        let head = "start\n";
+        let mut original = String::with_capacity(cap);
+        original.push_str(head);
+        original.push_str(&"a".repeat(cap - head.len()));
+        let path = ws.app_dir().join("at-cap.txt");
+        std::fs::write(&path, &original).unwrap();
+        // Long enough that replacing it brings the file under the 8 MB a write may hold.
+        let old = "a".repeat(9 * 1024 * 1024);
+        let out = call(&e, "build_file_edit", json!({"path": "app/at-cap.txt", "old_text": old, "new_text": "b"})).unwrap();
+        assert_eq!(out["replaced"], 1);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.starts_with("start\nb"), "{:.20}", saved);
+        assert_eq!(saved.len(), cap - old.len() + 1);
     }
 
     /// "Work on my project" keeps the app in the project root: the default listing must be that
@@ -612,6 +887,31 @@ mod tests {
         assert_eq!(routes.get("note"), None, "{routes}");
     }
 
+    /// Commands run in app/, so a climb into the project's own folder is inside, not outside.
+    #[cfg(unix)]
+    #[test]
+    fn a_build_command_can_remove_its_own_folder_above_app() {
+        let (_d, ws, e) = building();
+        std::fs::create_dir_all(ws.root.join("reports")).unwrap();
+        std::fs::write(ws.root.join("reports/run"), "x").unwrap();
+        let r = call(&e, "build_command_run", json!({"command": "rm -r ../reports/run"})).unwrap();
+        assert_eq!(r["succeeded"].as_bool(), Some(true), "{r}");
+        assert!(!ws.root.join("reports/run").exists());
+    }
+
+    /// A build command runs in `app/`, so a bare `builtin cd` (or `command cd`, `eval cd` or an
+    /// escaped `cd`) moves the shell before the delete without a leading `cd` to follow. It must
+    /// be refused, not resolved from app/ (#2485).
+    #[cfg(unix)]
+    #[test]
+    fn a_build_command_cannot_hide_a_cd_from_the_delete_check() {
+        let (_d, _ws, e) = building();
+        for command in ["builtin cd && rm -r ../victim", "command cd && rm -r ../victim", "eval cd && rm -r ../victim", "\\cd && rm -r ../victim"] {
+            let err = call(&e, "build_command_run", json!({"command": command})).unwrap_err();
+            assert!(err.message.contains("never allows deleting anything outside the project"), "{command}: {}", err.message);
+        }
+    }
+
     #[test]
     fn the_checklist_is_checked() {
         let (_d, _ws, e) = building();
@@ -626,5 +926,50 @@ mod tests {
         let e = Engine::new(crate::testing::session());
         let err = call(&e, "build_files_list", json!({})).unwrap_err();
         assert_eq!(err.code, ErrorCode::FeatureMissing);
+    }
+
+    #[test]
+    fn app_relative_paths_fall_back_to_app_dir() {
+        let (_d, ws, e) = building();
+        call(&e, "build_file_write", json!({"path": "app/crates/example/src/board.rs", "content": "pub struct Board;\n"})).unwrap();
+
+        // Compiler errors from build_command_run emit paths relative to app/ (without app/ prefix).
+        let r = call(&e, "build_file_read", json!({"path": "crates/example/src/board.rs"})).unwrap();
+        assert_eq!(r["path"], "app/crates/example/src/board.rs");
+        assert_eq!(r["text"], "pub struct Board;\n");
+
+        // build_file_edit falls back to the existing file in app/.
+        let ed = call(&e, "build_file_edit", json!({"path": "crates/example/src/board.rs", "old_text": "Board", "new_text": "CanvasBoard"})).unwrap();
+        assert_eq!(ed["edited"], "app/crates/example/src/board.rs");
+        assert!(std::fs::read_to_string(ws.app_dir().join("crates/example/src/board.rs")).unwrap().contains("CanvasBoard"));
+
+        // build_files_list falls back when listing an app-relative subdirectory.
+        let list = call(&e, "build_files_list", json!({"path": "crates/example"})).unwrap();
+        assert_eq!(list["root"], "app/crates/example");
+        assert!(list["entries"].to_string().contains("app/crates/example/src/board.rs"), "{list}");
+
+        // build_file_write writes inside app/ when the parent folder already exists in app/ and not at root.
+        let wr = call(&e, "build_file_write", json!({"path": "crates/example/src/new_mod.rs", "content": "pub struct NewMod;\n"})).unwrap();
+        assert_eq!((wr["written"].as_str(), wr.get("note")), (Some("app/crates/example/src/new_mod.rs"), None));
+        assert!(ws.app_dir().join("crates/example/src/new_mod.rs").is_file());
+        assert!(!ws.root.join("crates/example/src/new_mod.rs").exists());
+
+        // Overwriting an existing file via build_file_write without app/ also targets app/.
+        let ov = call(&e, "build_file_write", json!({"path": "crates/example/src/board.rs", "content": "pub struct Updated;\n"})).unwrap();
+        assert_eq!(ov["written"], "app/crates/example/src/board.rs");
+
+        // Root-level stray file without an app-specific parent still writes to root with the note.
+        let stray = call(&e, "build_file_write", json!({"path": "README.md", "content": "hi"})).unwrap();
+        assert!(stray["note"].as_str().unwrap().contains("outside app/"), "{stray}");
+
+        // Explicit app/ paths (including ./app/...) must never fall back into a nested app/app/.
+        call(&e, "build_file_write", json!({"path": "app/app/page.tsx", "content": "nested"})).unwrap();
+        let err_plain = call(&e, "build_file_read", json!({"path": "app/page.tsx"})).unwrap_err();
+        let err_dot = call(&e, "build_file_read", json!({"path": "./app/page.tsx"})).unwrap_err();
+        assert_eq!(err_plain.code, err_dot.code);
+        let written = call(&e, "build_file_write", json!({"path": "./app/page.tsx", "content": "top"})).unwrap();
+        assert_eq!(written["written"], "app/page.tsx");
+        assert_eq!(std::fs::read_to_string(ws.app_dir().join("app/page.tsx")).unwrap(), "nested");
+        assert_eq!(std::fs::read_to_string(ws.app_dir().join("page.tsx")).unwrap(), "top");
     }
 }

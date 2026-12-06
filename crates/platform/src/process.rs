@@ -56,9 +56,13 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_STDOUT_CAP: usize = 16 * 1024 * 1024;
 /// Default stderr cap.
 pub const DEFAULT_STDERR_CAP: usize = 1024 * 1024;
+/// How much of a stream's end is kept once it passes its cap, for a failure's message.
+const TAIL_KEEP: usize = 16 * 1024;
 /// How long to wait for the output threads after the child exits (an escaped grandchild may hold
 /// the pipe open; we stop waiting rather than hang).
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// How long a program we stopped gets to be gone before we stop waiting for it.
+const REAP_GRACE: Duration = Duration::from_secs(5);
 /// Longest partial line kept before it is delivered anyway. MCP servers answer `tools/list` as
 /// one JSON-RPC line that can be megabytes (a plugin with many richly described tools), so this
 /// must cover such a whole line: a fragment is not JSON, and the answer would never parse.
@@ -83,6 +87,7 @@ pub struct Process {
     label: Option<String>,
     remediation: Option<String>,
     hands_off: bool,
+    behind: bool,
 }
 
 impl std::fmt::Debug for Process {
@@ -100,6 +105,11 @@ pub struct Output {
     pub success: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// The last bytes printed after `stdout` filled, when it was longer; empty otherwise. The
+    /// start stays in `stdout` for the tools that parse it, while errors show this end.
+    pub stdout_tail: Vec<u8>,
+    /// The last bytes printed after `stderr` filled, when it was longer; empty otherwise.
+    pub stderr_tail: Vec<u8>,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
     pub duration: Duration,
@@ -112,6 +122,22 @@ impl Output {
 
     pub fn stderr_text(&self) -> String {
         String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+
+    /// The end of stdout: the kept tail when more was printed than the cap, else all of it.
+    pub fn stdout_end_text(&self) -> String {
+        if self.stdout_tail.is_empty() { self.stdout_text() } else { String::from_utf8_lossy(&self.stdout_tail).into_owned() }
+    }
+
+    /// The end of stderr: the kept tail when more was printed than the cap, else all of it.
+    pub fn stderr_end_text(&self) -> String {
+        if self.stderr_tail.is_empty() { self.stderr_text() } else { String::from_utf8_lossy(&self.stderr_tail).into_owned() }
+    }
+
+    /// The end of the program's failure output: stderr, or stdout when stderr is blank.
+    pub fn end_text(&self) -> String {
+        let stderr_blank = self.stderr.iter().all(u8::is_ascii_whitespace) && self.stderr_tail.iter().all(u8::is_ascii_whitespace);
+        if stderr_blank { self.stdout_end_text() } else { self.stderr_end_text() }
     }
 }
 
@@ -134,6 +160,7 @@ impl Process {
             label: None,
             remediation: None,
             hands_off: false,
+            behind: false,
         }
     }
 
@@ -192,6 +219,17 @@ impl Process {
     /// drop or the deadline, then all of it is stopped. A failed exit still ends the run at once.
     pub fn hands_off(mut self) -> Self {
         self.hands_off = true;
+        self
+    }
+
+    /// Keep the program's windows behind every other window, without activating them, for as long
+    /// as it runs (Windows; elsewhere it opens as usual): for a run we picture while the person
+    /// works, so its window rarely lands on top of what they're doing (a program that takes focus
+    /// keeps it). Starting it waits for a helper, usually about a second and at most 15 s; the
+    /// wait counts against the run's time limit and ends at a cancel, and a helper that can't
+    /// start leaves the program to open as usual.
+    pub fn behind_other_windows(mut self) -> Self {
+        self.behind = true;
         self
     }
 
@@ -272,6 +310,22 @@ impl Process {
     /// Start the child and supervise it on a background thread.
     pub fn spawn(self) -> Result<RunningProcess, ToolError> {
         let name = self.display();
+        // Ready before the program starts, so its first window is lowered as it shows. The wait
+        // is part of the run: it ends at a cancel and comes off the wall-clock limit.
+        let warmup = Instant::now();
+        let behind: Option<Box<crate::behind::KeepBehind>> = if self.behind {
+            match crate::behind::start(self.wall, self.cancel.as_ref()) {
+                #[cfg(windows)]
+                crate::behind::Started::Ready(b) => Some(b),
+                crate::behind::Started::Unavailable => None,
+                #[cfg(windows)]
+                crate::behind::Started::Cancelled => return Err(ToolError::cancelled()),
+            }
+        } else {
+            None
+        };
+        // What's left of the limit to enforce; messages still name the limit as configured.
+        let budget = if self.behind { self.wall.saturating_sub(warmup.elapsed()) } else { self.wall };
         let (program, lead) = crate::which::launch_target(&self.program);
         let mut wrap = CommandWrap::with_new(&program, |cmd| {
             cmd.args(&lead).args(&self.args);
@@ -304,6 +358,10 @@ impl Process {
         wrap.wrap(process_wrap::std::JobObject).wrap(process_wrap::std::CreationFlags(windows::Win32::System::Threading::CREATE_NO_WINDOW));
         let mut child = spawn_retrying(|| wrap.spawn()).map_err(|e| spawn_error(&name, &self.program, self.cwd.as_deref(), e, self.remediation.as_deref()))?;
         let pid = child.id();
+        #[cfg(windows)]
+        if let Some(b) = &behind {
+            b.watch(pid);
+        }
         let start = Instant::now();
         let activity = Arc::new(AtomicU64::new(0));
 
@@ -341,6 +399,7 @@ impl Process {
             name: name.clone(),
             start,
             wall: self.wall,
+            budget,
             idle: self.idle,
             hands_off: self.hands_off,
             cancel: self.cancel.clone(),
@@ -357,7 +416,7 @@ impl Process {
         if let Err(e) = spawned {
             return Err(ToolError::new(ErrorCode::ProgramFailed, format!("Could not start a thread to watch {name}: {e}")));
         }
-        Ok(RunningProcess { pid, name, stdin: user_stdin, kill, rx, result: None, hands_off: self.hands_off })
+        Ok(RunningProcess { pid, name, stdin: user_stdin, kill, rx, result: None, hands_off: self.hands_off, _behind: behind })
     }
 }
 
@@ -514,19 +573,18 @@ fn shell_word(s: &str) -> String {
 pub fn output_excerpt(text: &str) -> String {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let from = lines.len().saturating_sub(SHOWN_OUTPUT_LINES);
-    lines
-        .get(from..)
-        .unwrap_or_default()
-        .iter()
-        .map(|l| {
-            if l.chars().count() > SHOWN_OUTPUT_LINE_CHARS {
-                format!("{}…", l.chars().take(SHOWN_OUTPUT_LINE_CHARS).collect::<String>())
-            } else {
-                l.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    lines.get(from..).unwrap_or_default().iter().copied().map(clip_end).collect::<Vec<_>>().join("\n")
+}
+
+/// A line cut to a readable length at its end: the last part is what a failure says.
+fn clip_end(line: &str) -> String {
+    let n = line.chars().count();
+    if n > SHOWN_OUTPUT_LINE_CHARS {
+        let kept: String = line.chars().skip(n - SHOWN_OUTPUT_LINE_CHARS).collect();
+        format!("…{kept}")
+    } else {
+        line.to_string()
+    }
 }
 
 /// The line of a program's output that says what went wrong: the last one, or, when a crash ends
@@ -538,7 +596,7 @@ fn headline(text: &str) -> String {
         let frames_start = lines.get(..=last).unwrap_or_default().iter().rposition(|l| !is_stack_frame(l))?;
         lines.get(frames_start)
     });
-    above_trace.or(lines.last()).map(|l| l.to_string()).unwrap_or_default()
+    above_trace.or(lines.last()).map(|l| clip_end(l)).unwrap_or_default()
 }
 
 /// A stack frame: `at f (/app/chunk.js:96:6417)`, `at node:internal/main:28:49`,
@@ -549,6 +607,13 @@ fn is_stack_frame(line: &str) -> bool {
     at_line || (line.starts_with("... ") && line.ends_with(" more"))
 }
 
+/// The line that says what went wrong: from the end of a long output when it carries the error,
+/// else from the start (a crash's error sits above its stack trace, which can fill the end).
+fn headline_of(head: &str, end: &str) -> String {
+    let end_line = headline(end);
+    if end_line.is_empty() || is_stack_frame(&end_line) || end_line.starts_with("Node.js v") { headline(head) } else { end_line }
+}
+
 /// The error for a non-zero exit, with the last part of stderr (or stdout) for context.
 pub fn nonzero_error(name: &str, out: &Output) -> ToolError {
     nonzero_error_with(name, out, None)
@@ -557,13 +622,23 @@ pub fn nonzero_error(name: &str, out: &Output) -> ToolError {
 /// [`nonzero_error`], also saying what was run so the person can run it themselves.
 pub fn nonzero_error_with(name: &str, out: &Output, command: Option<&str>) -> ToolError {
     let code = out.code.map(|c| c.to_string()).unwrap_or_else(|| "a signal".into());
-    let stderr_tail = tail(&out.stderr, 2000);
-    let context = if stderr_tail.trim().is_empty() { tail(&out.stdout, 2000) } else { stderr_tail };
-    let first_line = headline(&String::from_utf8_lossy(if out.stderr.iter().all(u8::is_ascii_whitespace) { &out.stdout } else { &out.stderr }));
+    // The head is kept for parsers and a crash's first lines; the tail is how a long run ended.
+    let stderr_blank = out.stderr.iter().all(u8::is_ascii_whitespace) && out.stderr_tail.iter().all(u8::is_ascii_whitespace);
+    let (head, end, truncated) = if stderr_blank {
+        (String::from_utf8_lossy(&out.stdout), out.stdout_end_text(), out.stdout_truncated)
+    } else {
+        (String::from_utf8_lossy(&out.stderr), out.stderr_end_text(), out.stderr_truncated)
+    };
+    let end_shown = if end.trim().is_empty() && !head.trim().is_empty() { head.as_ref() } else { end.as_str() };
+    let context = tail(end_shown.as_bytes(), 2000);
+    let first_line = headline_of(head.as_ref(), &end);
     let msg =
         if first_line.is_empty() { format!("{name} stopped with exit code {code}.") } else { format!("{name} stopped with exit code {code}: {first_line}") };
     let excerpt = output_excerpt(&context);
     let mut said = if excerpt.is_empty() { format!("{name} printed nothing.") } else { format!("What {name} printed last:\n{excerpt}") };
+    if truncated {
+        said.push_str("\n\nThe output was cut; its last part is shown.");
+    }
     if let Some(command) = command {
         said.push_str(&format!("\n\nTo try it yourself, run:\n{command}"));
     }
@@ -581,6 +656,8 @@ pub struct RunningProcess {
     rx: Receiver<Result<Output, ToolError>>,
     result: Option<Result<Output, ToolError>>,
     hands_off: bool,
+    /// The helper keeping its windows behind ([`Process::behind_other_windows`]), stopped with it.
+    _behind: Option<Box<crate::behind::KeepBehind>>,
 }
 
 impl std::fmt::Debug for RunningProcess {
@@ -611,6 +688,20 @@ impl RunningProcess {
         self.kill();
         self.pull(Some(d));
         self.result.is_some()
+    }
+
+    /// Ask the program to close, wait at most `grace` for it to end, then kill the whole group and
+    /// wait as [`RunningProcess::kill_and_wait`] does. A helper the program had launchd start isn't
+    /// in its group, so only the program's own quit can stop it before it's left holding the
+    /// program's files. `owner` is the process in its group that should be asked, when that isn't
+    /// the one started (a launcher's child that owns the window); `None` asks the one started.
+    /// Only that process is asked, so a launcher waiting on it doesn't end first, which would
+    /// kill the group before its shutdown is done. Returns whether the end was confirmed in time.
+    pub fn close_and_wait(&mut self, owner: Option<u32>, grace: Duration, d: Duration) -> bool {
+        if !self.is_finished() && ask_to_close(owner.unwrap_or(self.pid)) {
+            self.pull(Some(grace));
+        }
+        self.kill_and_wait(d)
     }
 
     fn pull(&mut self, block: Option<Duration>) {
@@ -660,6 +751,32 @@ impl RunningProcess {
     }
 }
 
+/// An app quits as if the person chose Quit; anything else gets SIGTERM. Returns whether the
+/// request went out.
+#[cfg(target_os = "macos")]
+fn ask_to_close(pid: u32) -> bool {
+    let app = i32::try_from(pid).ok().and_then(objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier);
+    app.is_some_and(|app| app.terminate()) || terminate(pid)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn ask_to_close(pid: u32) -> bool {
+    terminate(pid)
+}
+
+/// Asking on Windows means posting WM_CLOSE to the program's windows, which needs `unsafe` and the
+/// workspace forbids it, so the program is killed straight away (ROADMAP R2.4).
+#[cfg(windows)]
+fn ask_to_close(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn terminate(pid: u32) -> bool {
+    use nix::sys::signal::{Signal, kill};
+    i32::try_from(pid).is_ok_and(|pid| kill(nix::unistd::Pid::from_raw(pid), Signal::SIGTERM).is_ok())
+}
+
 impl Drop for RunningProcess {
     fn drop(&mut self) {
         self.kill.store(true, Ordering::SeqCst);
@@ -673,22 +790,42 @@ impl Drop for RunningProcess {
 
 struct Capped {
     data: Vec<u8>,
+    /// The last bytes after `data` filled, so a failure can show how the program ended.
+    tail: std::collections::VecDeque<u8>,
     cap: usize,
+    tail_cap: usize,
     truncated: bool,
 }
 
 impl Capped {
     fn new(cap: usize) -> Self {
-        Capped { data: Vec::new(), cap, truncated: false }
+        Capped { data: Vec::new(), tail: std::collections::VecDeque::new(), cap, tail_cap: TAIL_KEEP.min(cap), truncated: false }
     }
 
     fn push(&mut self, bytes: &[u8]) {
         let room = self.cap.saturating_sub(self.data.len());
-        if bytes.len() > room {
-            self.truncated = true;
+        if bytes.len() <= room {
+            self.data.extend_from_slice(bytes);
+            return;
         }
-        if let Some(part) = bytes.get(..room.min(bytes.len())) {
+        self.truncated = true;
+        if let Some(part) = bytes.get(..room) {
             self.data.extend_from_slice(part);
+        }
+        let rest = bytes.get(room..).unwrap_or_default();
+        // Keep the last `tail_cap` bytes of everything past the head.
+        if rest.len() >= self.tail_cap {
+            self.tail.clear();
+            let from = rest.len().saturating_sub(self.tail_cap);
+            if let Some(part) = rest.get(from..) {
+                self.tail.extend(part.iter().copied());
+            }
+        } else {
+            let over = self.tail.len().saturating_add(rest.len()).saturating_sub(self.tail_cap);
+            for _ in 0..over.min(self.tail.len()) {
+                self.tail.pop_front();
+            }
+            self.tail.extend(rest.iter().copied());
         }
     }
 }
@@ -755,7 +892,10 @@ struct Supervisor {
     child: Box<dyn ChildWrapper>,
     name: String,
     start: Instant,
+    /// The wall-clock limit as configured, for messages.
     wall: Duration,
+    /// What's left of it once the program starts (less a keep-behind helper's start), enforced.
+    budget: Duration,
     idle: Option<Duration>,
     hands_off: bool,
     cancel: Option<Cancel>,
@@ -777,20 +917,29 @@ enum Stop {
 impl Supervisor {
     fn run(mut self) -> Result<Output, ToolError> {
         let stop = self.watch();
-        if !matches!(stop, Stop::Exited(_)) {
-            let _ = self.child.start_kill();
-            let _ = self.child.kill();
-        } else {
-            // The leader exited; take any leftover group members with it so they can't hold the pipes.
-            let _ = self.child.kill();
-        }
+        // Stopped, or the leader exited: take any leftover group members with it so they can't
+        // hold the pipes.
+        end(self.child.as_mut(), &self.name);
         self.drain();
         let duration = self.start.elapsed();
-        let (stdout, stdout_truncated) = take(&self.out_buf);
-        let (stderr, stderr_truncated) = take(&self.err_buf);
-        let partial = || serde_json::json!({"stdout_tail": tail(&stdout, 2000), "stderr_tail": tail(&stderr, 2000)});
+        let (stdout, stdout_tail, stdout_truncated) = take(&self.out_buf);
+        let (stderr, stderr_tail, stderr_truncated) = take(&self.err_buf);
+        let partial = || {
+            let end = |head: &[u8], end_bytes: &[u8]| if end_bytes.is_empty() { tail(head, 2000) } else { tail(end_bytes, 2000) };
+            serde_json::json!({"stdout_tail": end(&stdout, &stdout_tail), "stderr_tail": end(&stderr, &stderr_tail)})
+        };
         match stop {
-            Stop::Exited(status) => Ok(Output { code: status.code(), success: status.success(), stdout, stderr, stdout_truncated, stderr_truncated, duration }),
+            Stop::Exited(status) => Ok(Output {
+                code: status.code(),
+                success: status.success(),
+                stdout,
+                stderr,
+                stdout_tail,
+                stderr_tail,
+                stdout_truncated,
+                stderr_truncated,
+                duration,
+            }),
             Stop::Wall => Err(ToolError::new(ErrorCode::TimedOut, format!("{} took longer than {} s and was stopped.", self.name, self.wall.as_secs()))
                 .with_remediation("Try a smaller job, or raise the time limit in Settings.")
                 .with_details(serde_json::json!({"deadline": "wall", "timeout_ms": self.wall.as_millis() as u64, "partial": partial()}))),
@@ -829,7 +978,7 @@ impl Supervisor {
                 return handed_off.map_or(Stop::Cancelled, Stop::Exited);
             }
             let elapsed = self.start.elapsed();
-            if elapsed >= self.wall {
+            if elapsed >= self.budget {
                 return Stop::Wall;
             }
             if let Some(idle) = self.idle {
@@ -858,9 +1007,33 @@ impl Supervisor {
     }
 }
 
-fn take(buf: &Arc<Mutex<Capped>>) -> (Vec<u8>, bool) {
+/// Stop a program and whatever it started, waiting only [`REAP_GRACE`] for it to be gone. The
+/// library's own `kill()` waits with no limit: for the process, which can outlive its stop for
+/// as long as a driver holds one of its threads, and on Windows then for a job message the
+/// system doesn't promise to send. That was the one step of a run that neither its time limit
+/// nor a cancel could reach (#1438).
+fn end(child: &mut dyn ChildWrapper, name: &str) {
+    let _ = child.start_kill();
+    let deadline = Instant::now() + REAP_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                log::warn!("{name}: still there {} s after it was stopped; not waiting for it", REAP_GRACE.as_secs());
+                return;
+            }
+            Err(e) => {
+                log::warn!("{name}: couldn't tell whether it ended after it was stopped: {e}");
+                return;
+            }
+        }
+    }
+}
+
+fn take(buf: &Arc<Mutex<Capped>>) -> (Vec<u8>, Vec<u8>, bool) {
     let mut g = buf.lock().unwrap_or_else(PoisonError::into_inner);
-    (std::mem::take(&mut g.data), g.truncated)
+    (std::mem::take(&mut g.data), g.tail.drain(..).collect(), g.truncated)
 }
 
 /// A program started in its own window that is meant to outlive us: a finished game, an
@@ -923,6 +1096,11 @@ impl Launch {
     /// Write what the program prints (output and errors) to this file, replacing it. A file, not
     /// a pipe: the program keeps running after we exit, and writing to a pipe nobody reads would
     /// fail (or stop it).
+    ///
+    /// The file is opened for the program to append to, and while we are alive it is cut back to
+    /// empty once it passes [`LOG_CAP`](crate::process::LOG_CAP), so a program that prints
+    /// forever cannot fill the disk. Nothing breaks when it is cut: the program's next write lands
+    /// at the new end. Once we have exited the cut stops, and the file grows as it always did.
     pub fn log_to(mut self, file: impl Into<PathBuf>) -> Self {
         self.log = Some(file.into());
         self
@@ -963,7 +1141,7 @@ impl Launch {
         use_search_path(&mut cmd);
         match &self.log {
             Some(path) => {
-                let out = std::fs::File::create(path).map_err(|e| ToolError::io(path.display(), e))?;
+                let out = open_log(path).map_err(|e| ToolError::io(path.display(), e))?;
                 let err = out.try_clone().map_err(|e| ToolError::io(path.display(), e))?;
                 cmd.stdout(out).stderr(err);
             }
@@ -995,8 +1173,18 @@ impl Launch {
         // Reap it when it closes. If no thread can be made the child still runs (and `ended`
         // stays unknown); on Unix it stays a zombie until we exit, which is harmless.
         let watched = launched.clone();
+        let log = self.log.clone();
         let _ = std::thread::Builder::new().name(format!("launched-{name}")).spawn(move || {
+            let mut next_cut = Instant::now() + LOG_CUT_EVERY;
             while watched.poll().is_none() {
+                // Keep the log bounded while the program runs; the watch ends with it, so a program
+                // that outlives us is left exactly as it was before.
+                if let Some(path) = &log
+                    && Instant::now() >= next_cut
+                {
+                    cut_log(path);
+                    next_cut = Instant::now() + LOG_CUT_EVERY;
+                }
                 std::thread::sleep(LAUNCH_POLL);
             }
             if let Some(Ended { code: Some(c), .. }) = watched.ended()
@@ -1011,6 +1199,41 @@ impl Launch {
 
 /// How often a launched program is checked for having ended.
 const LAUNCH_POLL: Duration = Duration::from_millis(250);
+
+/// How big a launched program's log may get while we are alive: past this it is cut back to empty.
+/// A run's log is read for its last lines (a build's warnings, a game's crash), so keeping the tail
+/// is what matters and a cap this size holds many screens of it.
+pub const LOG_CAP: u64 = 1024 * 1024;
+
+/// How often the log is measured against [`LOG_CAP`].
+const LOG_CUT_EVERY: Duration = Duration::from_secs(2);
+
+/// Open a launched program's log for it to write to: appended, never truncated by its own writes,
+/// so a cut made from our side leaves nothing for it to trip over.
+fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    // Windows refuses one open that both truncates and appends, so replace the file and then hand
+    // the program a handle that only appends.
+    std::fs::File::create(path)?;
+    std::fs::OpenOptions::new().append(true).open(path)
+}
+
+/// Cut a log back to empty once it has passed [`LOG_CAP`]. The program holding it open appends, so
+/// its next write lands at the new end; if the file can't be cut (someone else holds it), it is
+/// simply left alone until the next look.
+fn cut_log(path: &std::path::Path) {
+    let Ok(size) = std::fs::metadata(path).map(|m| m.len()) else { return };
+    if size <= LOG_CAP {
+        return;
+    }
+    match open_log_for_cut(path) {
+        Ok(()) => log::info!("cut {} at {size} bytes", path.display()),
+        Err(e) => log::warn!("could not cut {} at {size} bytes: {e}", path.display()),
+    }
+
+    fn open_log_for_cut(path: &std::path::Path) -> std::io::Result<()> {
+        std::fs::OpenOptions::new().write(true).open(path)?.set_len(0)
+    }
+}
 
 /// A program started with [`Launch::start_watched`]. Clones share the same program.
 #[derive(Debug, Clone)]
@@ -1090,22 +1313,24 @@ impl Launched {
     }
 
     /// Stop it (the program itself; what it started on its own may stay). Returns once it has
-    /// ended, or false if it couldn't be stopped.
+    /// ended, or false if it couldn't be stopped or is still there [`REAP_GRACE`] later. The
+    /// library's `kill()` waits with no limit (#1438), and waiting under the lock would hold up
+    /// the watcher and everyone asking whether it runs.
     pub fn stop(&self) -> bool {
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if st.ended.is_some() {
-            return true;
-        }
-        let Some(child) = st.child.as_mut() else { return false };
-        let _ = child.kill();
-        match child.wait() {
-            Ok(status) => {
-                st.ended = Some(Ended { code: status.code(), after: self.started.elapsed() });
-                st.child = None;
-                true
+        {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.ended.is_some() {
+                return true;
             }
-            Err(_) => false,
+            let Some(child) = st.child.as_mut() else { return false };
+            // A program that just ended refuses the kill: the wait below says how it ended.
+            let _ = child.start_kill();
         }
+        let ended = self.wait_timeout(REAP_GRACE).is_some();
+        if !ended {
+            log::warn!("program {}: still there {} s after it was stopped; not waiting for it", self.pid, REAP_GRACE.as_secs());
+        }
+        ended
     }
 }
 
@@ -1281,6 +1506,73 @@ mod launch_tests {
         assert!(!l.is_running());
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(text.contains("out-line") && text.contains("err-line"), "{text}");
+    }
+
+    /// A program that prints far more than the cap keeps running to the end, and its log is cut
+    /// while it writes: the cut is ours, not something its own writes run into.
+    #[test]
+    fn a_launched_programs_log_is_cut_back_while_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("run.log");
+        std::fs::write(dir.path().join("log-path"), log.display().to_string()).unwrap();
+        std::fs::write(dir.path().join("log-writer"), b"go").unwrap();
+        let l = Launch::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "process::launch_tests::log_writer_stand_in"])
+            .cwd(dir.path())
+            .hide_console()
+            .log_to(&log)
+            .start_watched()
+            .unwrap();
+        let ended = l.wait_timeout(Duration::from_secs(120)).expect("the writer ended");
+        assert_eq!(ended.code, Some(0), "a cut never breaks the program's own writes");
+        let report = std::fs::read_to_string(dir.path().join("wrote")).unwrap();
+        let (wrote, cuts): (u64, u32) = {
+            let mut parts = report.split_whitespace();
+            (parts.next().unwrap().parse().unwrap(), parts.next().unwrap().parse().unwrap())
+        };
+        assert!(wrote > LOG_CAP, "the stand-in printed more than the cap: {wrote}");
+        // The stand-in waits for a cut and writes on past it, so this doesn't depend on how fast
+        // the cuts come: it printed more than the cap, saw the file shrink, and its later writes
+        // were accepted.
+        assert!(cuts >= 1, "the log was cut while the program ran: {report}");
+        let kept = std::fs::metadata(&log).unwrap().len();
+        assert!(kept <= 2 * LOG_CAP, "the log stayed small after {wrote} bytes: {kept}");
+    }
+
+    /// Prints past the cap in chunks, waits to see its own log shrink, writes on to show the cut
+    /// left its writes alone, then says how much it printed and how many cuts it saw. Only runs
+    /// when the test above leaves its guard files in the working directory.
+    #[test]
+    #[ignore = "stand-in invoked by a_launched_programs_log_is_cut_back_while_it_runs"]
+    fn log_writer_stand_in() {
+        use std::io::Write;
+        if std::fs::read("log-writer").is_err() {
+            return;
+        }
+        let log = std::fs::read_to_string("log-path").unwrap().trim().to_string();
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut out = std::io::stdout();
+        let (mut wrote, mut cuts, mut last) = (0u64, 0u32, 0u64);
+        // Enough chunks for a loaded machine: a cut comes every couple of seconds, and this goes on
+        // until it has seen one and written past it.
+        for _ in 0..4096 {
+            out.write_all(&chunk).unwrap();
+            out.write_all(b"\n").unwrap();
+            out.flush().unwrap();
+            wrote += chunk.len() as u64 + 1;
+            let kept = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+            if kept < last {
+                cuts += 1;
+            }
+            last = kept;
+            // A cut has been seen and the writes after it have filled the file again, which is the
+            // thing worth proving: the cut doesn't get in the program's way.
+            if cuts > 0 && kept > LOG_CAP / 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::write("wrote", format!("{wrote} {cuts}")).unwrap();
     }
 
     #[test]
@@ -1507,6 +1799,48 @@ mod launch_tests {
 mod error_tests {
     use super::*;
 
+    /// A program that is still there after it was stopped, and whose `wait` never returns.
+    #[derive(Debug)]
+    struct Undying {
+        stopped: bool,
+    }
+
+    impl ChildWrapper for Undying {
+        fn inner(&self) -> &dyn ChildWrapper {
+            self
+        }
+        fn inner_mut(&mut self) -> &mut dyn ChildWrapper {
+            self
+        }
+        fn into_inner(self: Box<Self>) -> Box<dyn ChildWrapper> {
+            self
+        }
+        fn start_kill(&mut self) -> std::io::Result<()> {
+            self.stopped = true;
+            Ok(())
+        }
+        fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            Ok(None)
+        }
+        fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
+    }
+
+    /// #1438: a check sat for hours with Pause dead. Stopping a program waited for it with no
+    /// limit, so one that outlived its stop held the run past every deadline.
+    #[test]
+    fn a_program_that_outlives_its_stop_is_not_waited_for() {
+        let mut child = Undying { stopped: false };
+        let started = Instant::now();
+        end(&mut child, "the program");
+        assert!(child.stopped, "it is still told to stop");
+        let took = started.elapsed();
+        assert!(took >= REAP_GRACE && took < REAP_GRACE + Duration::from_secs(5), "{took:?}");
+    }
+
     /// An npm shim whose Node is missing is a missing program, named, with what to do about it.
     #[test]
     fn a_shim_without_its_interpreter_says_so() {
@@ -1564,11 +1898,37 @@ mod error_tests {
             success: false,
             stdout: Vec::new(),
             stderr: bun.into(),
+            stdout_tail: Vec::new(),
+            stderr_tail: Vec::new(),
             stdout_truncated: false,
             stderr_truncated: false,
             duration: Duration::ZERO,
         };
         assert_eq!(nonzero_error("OpenCode", &out).message, "OpenCode stopped with exit code 1: error: No provider is set up");
+    }
+
+    /// A failure whose last line is longer than the excerpt's line limit shows the line's end,
+    /// where the error is, not its start.
+    #[test]
+    fn a_long_last_line_shows_its_end() {
+        let line = format!("{}REAL-ERROR", "w".repeat(1000));
+        let shown = output_excerpt(&line);
+        assert!(shown.starts_with('…') && shown.contains("REAL-ERROR"), "{shown}");
+        assert_eq!(shown.chars().count(), SHOWN_OUTPUT_LINE_CHARS + 1);
+    }
+
+    /// The failure's text is stderr, or stdout when stderr is blank, and its kept end when the
+    /// stream was longer than its cap.
+    #[test]
+    fn end_text_uses_stderr_or_stdout_and_the_tail() {
+        let stderr = Output { stderr: b"warn\n".to_vec(), ..Default::default() };
+        assert_eq!(stderr.end_text(), "warn\n");
+        let stdout = Output { stdout: b"out\n".to_vec(), ..Default::default() };
+        assert_eq!(stdout.end_text(), "out\n");
+        let tail = Output { stderr: b"head".to_vec(), stderr_tail: b"REAL".to_vec(), ..Default::default() };
+        assert_eq!(tail.end_text(), "REAL");
+        let blank = Output { stderr: b"  ".to_vec(), stderr_tail: b"REAL".to_vec(), ..Default::default() };
+        assert_eq!(blank.end_text(), "REAL", "a blank head doesn't hide the tail");
     }
 
     /// #721: a saved path to a program that an update moved said "isn't installed or isn't on your
@@ -1610,6 +1970,17 @@ mod error_tests {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// A run kept behind other windows still runs where there's no helper, and its time limit is
+    /// still reported as the one set, not what was left of it once the helper had its turn.
+    #[test]
+    fn a_run_kept_behind_reports_its_limit_as_set() {
+        let out = Process::new("sh").args(["-c", "echo hi"]).behind_other_windows().run().unwrap();
+        assert!(out.success && out.stdout_text().contains("hi"));
+        let err = Process::new("sleep").arg("30").timeout(Duration::from_secs(1)).behind_other_windows().run().unwrap_err();
+        assert_eq!(err.code, ErrorCode::TimedOut);
+        assert_eq!(err.details.unwrap()["timeout_ms"], 1000);
+    }
 
     /// #152, #95: a program that is there but can't start (an npm script whose `node` is missing)
     /// said "isn't installed or isn't on your PATH". It names the file and what to look at; a
@@ -1702,6 +2073,48 @@ mod tests {
         assert!(out.stdout.is_empty());
     }
 
+    /// R2.4: a pictured program was killed outright, so it never got to stop what it started
+    /// outside its group. Asked to close, it runs its own shutdown before the kill.
+    #[test]
+    fn a_program_asked_to_close_runs_its_shutdown_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let tidied = dir.path().join("tidied");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut p = Process::new("sh")
+            .args(["-c", "trap ': > tidied; exit 0' TERM; echo ready; while :; do sleep 1; done"])
+            .cwd(dir.path())
+            .on_stdout_line(move |l| {
+                let _ = tx.send(l.to_string());
+            })
+            .spawn()
+            .unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)).ok().as_deref(), Some("ready"));
+        assert!(p.close_and_wait(None, Duration::from_secs(10), Duration::from_secs(5)));
+        assert!(tidied.exists(), "it was killed before it could run its shutdown");
+    }
+
+    /// The window's owner can be a launcher's child: it's the one asked, and the launcher, which
+    /// waits for it, doesn't end first and take the group (and the child's shutdown) with it.
+    #[test]
+    fn a_launchers_child_asked_to_close_runs_its_shutdown_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let tidied = dir.path().join("tidied");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let child = "trap 'sleep 1; : > tidied; exit 0' TERM; echo \\$\\$; while :; do sleep 1; done";
+        let mut p = Process::new("sh")
+            .args(["-c", &format!("sh -c \"{child}\" & wait")])
+            .cwd(dir.path())
+            .on_stdout_line(move |l| {
+                let _ = tx.send(l.to_string());
+            })
+            .spawn()
+            .unwrap();
+        let owner: u32 = rx.recv_timeout(Duration::from_secs(20)).unwrap().trim().parse().unwrap();
+        assert_ne!(owner, p.pid(), "the child is another process");
+        assert!(p.close_and_wait(Some(owner), Duration::from_secs(10), Duration::from_secs(5)));
+        assert!(tidied.exists(), "it was killed before it could run its shutdown");
+    }
+
     #[test]
     fn stdin_bytes_are_fed_then_closed() {
         let out = Process::new("cat").stdin_bytes(b"abc\ndef".to_vec()).run().unwrap();
@@ -1736,6 +2149,60 @@ mod tests {
         assert!(out.success);
         assert_eq!(out.stdout.len(), 1024);
         assert!(out.stdout_truncated);
+    }
+
+    /// A failed program that prints far more to stderr than the cap keeps its real, last error:
+    /// the message names it and the excerpt shows the end, with the cut said out loud.
+    #[test]
+    fn a_long_failure_keeps_its_last_output() {
+        let out = Process::new("sh").args(["-c", "head -c 4194304 /dev/zero | tr '\\0' w >&2; echo REAL-ERROR >&2; exit 1"]).stderr_cap(4096).run().unwrap();
+        assert!(!out.success && out.stderr_truncated);
+        assert_eq!(out.stderr.len(), 4096);
+        let err = nonzero_error("sh", &out);
+        assert!(err.message.contains("REAL-ERROR"), "the real error is named: {:.200}", err.message);
+        assert!(out.stderr_end_text().contains("REAL-ERROR"), "the end is kept: {}", out.stderr_end_text());
+        let help = err.remediation.unwrap_or_default();
+        assert!(help.contains("REAL-ERROR"), "the excerpt shows the end: {help}");
+        assert!(help.contains("cut"), "the error says the output was cut: {help}");
+    }
+
+    /// The same when the program writes its failure to stdout: the kept end is used.
+    #[test]
+    fn a_long_stdout_failure_keeps_its_last_output() {
+        let out = Process::new("sh").args(["-c", "head -c 4194304 /dev/zero | tr '\\0' w; echo REAL-ERROR; exit 1"]).stdout_cap(4096).run().unwrap();
+        assert!(!out.success && out.stdout_truncated);
+        assert_eq!(out.stdout.len(), 4096);
+        assert!(out.stdout_end_text().contains("REAL-ERROR"), "the end is kept: {}", out.stdout_end_text());
+        let err = nonzero_error("sh", &out);
+        assert!(err.message.contains("REAL-ERROR"), "the real error is named: {:.200}", err.message);
+        assert!(err.remediation.unwrap_or_default().contains("REAL-ERROR"), "the excerpt shows the end");
+    }
+
+    /// A truncated crash still gets its error line from the start: the end is only a stack trace,
+    /// which must not become the headline.
+    #[test]
+    fn a_truncated_crash_is_named_by_its_error_not_its_last_frame() {
+        let mut head = String::from("Error: Not signed in\n");
+        for i in 0..200 {
+            head.push_str(&format!("    at step{i} (/app/cli.js:{i}:1)\n"));
+        }
+        let mut tail = String::new();
+        for i in 200..400 {
+            tail.push_str(&format!("    at step{i} (/app/cli.js:{i}:1)\n"));
+        }
+        tail.push_str("\nNode.js v20.11.0\n");
+        let out = Output {
+            code: Some(1),
+            success: false,
+            stdout: Vec::new(),
+            stderr: head.into_bytes(),
+            stdout_tail: Vec::new(),
+            stderr_tail: tail.into_bytes(),
+            stdout_truncated: false,
+            stderr_truncated: true,
+            duration: Duration::ZERO,
+        };
+        assert!(nonzero_error("OpenCode", &out).message.contains("Not signed in"), "{}", nonzero_error("OpenCode", &out).message);
     }
 
     #[test]
