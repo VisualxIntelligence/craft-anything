@@ -5,6 +5,7 @@
 use super::cil::{self, Instr, Operand, OperandKind};
 use super::meta::{Metadata, t};
 use super::pe::{self, PeImage};
+use super::pseudo_cs;
 use super::sig::{Cur, GenCtx, Names, TypeSpecParent};
 use crate::FormatError;
 use crate::bytes::Reader;
@@ -1214,4 +1215,139 @@ impl Resolver<'_, '_> {
     fn method_info_light(&self, owner: u32, row: u32, opts: &MemberOptions) -> MethodInfo {
         self.method(owner, row, &MemberOptions { include_il: false, skip_bodies: true, ..opts.clone() })
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pseudo-C#
+
+/// One method body rendered as pseudo-C#.
+#[derive(Debug, Clone, Serialize)]
+pub struct PseudoMethod {
+    /// Full name of the declaring type.
+    pub type_name: String,
+    pub method: String,
+    /// The method's metadata token.
+    pub token: String,
+    /// `return Type Name(paramTypes)` as read from the signature.
+    pub signature: String,
+    /// IL body size in bytes, and how many instructions were decoded.
+    pub il_size: u32,
+    pub instructions: usize,
+    /// Local variable types declared by the body.
+    pub locals: Vec<String>,
+    /// Opcodes the renderer has no rule for, plus any decode or balance problem.
+    pub unhandled: Vec<String>,
+    /// Values left on the expression stack at the end of the body.
+    pub stack_left: usize,
+    /// False when `max_lines` cut the rendering short.
+    pub complete: bool,
+    pub text: String,
+}
+
+/// How one call token's signature looks to the renderer.
+fn call_shape_of(res: &Resolver<'_, '_>, tok: u32, g: &GenCtx<'_>, depth: u32) -> pseudo_cs::CallShape {
+    let md = res.md();
+    let tb = (tok >> 24) as u8;
+    let row = tok & 0x00ff_ffff;
+    let blob: &[u8] = match tb {
+        t::METHOD_DEF => md.blob_cell(t::METHOD_DEF, row, 4),
+        t::MEMBER_REF => md.blob_cell(t::MEMBER_REF, row, 2),
+        t::METHOD_SPEC if depth < 2 => {
+            return match md.coded(t::METHOD_SPEC, row, 0) {
+                Some((tb, r)) => call_shape_of(res, (u32::from(tb) << 24) | r, g, depth + 1),
+                None => pseudo_cs::CallShape { name: format!("token 0x{tok:08x}"), args: 0, has_this: false, returns_value: true },
+            };
+        }
+        _ => b"",
+    };
+    let name = res.method_token(tok, 0);
+    match res.names.method_sig(blob, g) {
+        Some(sig) => pseudo_cs::CallShape { name, args: sig.params.len(), has_this: sig.has_this, returns_value: sig.return_type != "void" },
+        None => pseudo_cs::CallShape { name, args: 0, has_this: false, returns_value: true },
+    }
+}
+
+/// Render one method body as pseudo-C#.
+///
+/// `type_name` matches a full name (`Ns.Type`), a nested name in either IL (`Ns.Outer/Inner`) or
+/// C# (`Ns.Outer.Inner`) form, or a simple name. `method_name` is the IL name as stored in
+/// metadata (`.ctor`, `.cctor`, `Main`). `overload_index` picks among same-named methods, in
+/// metadata order.
+pub fn method_pseudocode(a: &Assembly<'_>, type_name: &str, method_name: &str, overload_index: usize, max_lines: usize) -> Result<PseudoMethod, String> {
+    let md = &a.md;
+    let res = Resolver::new(a);
+    let owner = (1..=md.rows(t::TYPE_DEF))
+        .find(|&row| {
+            let full = res.names.typedef_name(row);
+            full == type_name || full.replace('/', ".") == type_name || md.str_cell(t::TYPE_DEF, row, 1) == type_name
+        })
+        .ok_or_else(|| format!("no type named {type_name}"))?;
+    let g = GenCtx { type_params: res.names.type_generics(owner), method_params: &[] };
+    let overloads: Vec<u32> =
+        md.list(t::TYPE_DEF, owner, 5, t::METHOD_DEF, 65_536).into_iter().filter(|&m| md.str_cell(t::METHOD_DEF, m, 3) == method_name).collect();
+    if overloads.is_empty() {
+        return Err(format!("{} has no method named {method_name}", res.names.typedef_name(owner)));
+    }
+    let row = *overloads
+        .get(overload_index)
+        .ok_or_else(|| format!("overload_index {overload_index} is out of range; {method_name} has {} overload(s)", overloads.len()))?;
+    let rva = md.cell(t::METHOD_DEF, row, 0);
+    let off = a.pe.rva_to_offset(rva).ok_or_else(|| format!("method RVA {rva:#x} is outside the file"))?;
+    let body = cil::parse_body(a.data, off).ok_or_else(|| format!("unreadable method body at RVA {rva:#x}"))?;
+    let code = Reader::new(a.data).slice(body.code_offset, body.code_size as usize).unwrap_or(&[]);
+    let (instrs, issue) = cil::decode(code, 1_000_000);
+
+    let sig = res.names.method_sig(md.blob_cell(t::METHOD_DEF, row, 4), &g);
+    let mut pnames: BTreeMap<u32, String> = BTreeMap::new();
+    for p in md.list(t::METHOD_DEF, row, 5, t::PARAM, 4096) {
+        pnames.insert(md.cell(t::PARAM, p, 1), md.str_cell(t::PARAM, p, 2));
+    }
+    let mut params: Vec<String> = Vec::new();
+    if sig.as_ref().is_some_and(|s| s.has_this) {
+        params.push("this".into());
+    }
+    if let Some(s) = &sig {
+        for i in 0..s.params.len() {
+            let shown = pnames.get(&(i as u32 + 1)).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| format!("arg{}", params.len()));
+            params.push(shown);
+        }
+    }
+    let locals = if body.local_var_sig_token >> 24 == u32::from(t::STAND_ALONE_SIG) {
+        res.names.locals_sig(md.blob_cell(t::STAND_ALONE_SIG, body.local_var_sig_token & 0x00ff_ffff, 0), &g).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let local_names: Vec<String> = (0..locals.len()).map(|i| format!("loc{i}")).collect();
+
+    let call = |tok: u32| call_shape_of(&res, tok, &g, 0);
+    let field = |tok: u32| res.method_token(tok, 0);
+    let ty = |tok: u32| res.type_token(tok);
+    let string = |tok: u32| match md.user_string(tok & 0x00ff_ffff, 512) {
+        Some(s) => format!("{s:?}"),
+        None => format!("str_0x{:06x}", tok & 0x00ff_ffff),
+    };
+    let hooks = pseudo_cs::Hooks { call: &call, field: &field, ty: &ty, string: &string };
+    let rendered = pseudo_cs::render(&instrs, &params, &local_names, max_lines.clamp(1, 200_000), &hooks);
+
+    let mut unhandled = rendered.unhandled.clone();
+    if let Some(i) = issue {
+        unhandled.push(format!("IL_{:04x}: decode stopped ({})", i.offset, i.reason));
+    }
+    let signature = match &sig {
+        Some(s) => format!("{} {}({})", s.return_type, method_name, s.params.join(", ")),
+        None => format!("? {method_name}(?)"),
+    };
+    Ok(PseudoMethod {
+        type_name: res.names.typedef_name(owner),
+        method: method_name.to_string(),
+        token: token(t::METHOD_DEF, row),
+        signature,
+        il_size: body.code_size,
+        instructions: instrs.len(),
+        locals,
+        unhandled,
+        stack_left: rendered.stack_left,
+        complete: rendered.complete,
+        text: rendered.text(),
+    })
 }

@@ -54,6 +54,46 @@ Fixed:
 - **Packed strings.** Rust and Go store text back to back without terminators, so two literals
   read as one. Where code points into the middle of a string, a new one now starts there.
 
+## Verification round (2026-12-06, Windows 11, v0.7.0)
+
+Checked on a local build (`cargo build -p craft-anything-cli`, rustc 1.100.1) against real
+inputs; the three changes below are in this tree, with tests.
+
+- **New: `managed_method_pseudocode`** (`.NET method as pseudo-C#`, managed toolset, 312 engine
+  tools now). Folds one IL body onto an expression stack: calls with their arguments and `this`,
+  field reads and writes, arithmetic, casts, array indexing, `return`/`throw`, and conditional
+  branches as guarded `goto`s with `IL_xxxx:` labels. Signature, local types and every unrendered
+  opcode come back alongside the text, and the evidence carries a `pseudo_not_decompiled`
+  limitation (no braces, loops or exception regions). Verified against a `csc`-compiled sample
+  whose source is known: `Add` renders `loc0 = (a + b); goto IL_0007; return loc0;`, and
+  `Accumulate` renders `System.Console.WriteLine("hi")` and
+  `this.Sample.Calculator._total = (this.Sample.Calculator._total + x);`. Strings resolve through
+  the `#US` heap; `Owner::Member(sig)` displays as `Owner.Member`; an `ldloca` receiver drops its
+  `&`. Not checked: generic methods through `MethodSpec` (arity falls back to the stack),
+  exception regions, and switch/loop structure (by design).
+- **Source check on two older claims.** `crates/engines/src/frida.rs` is a real adapter that
+  shells out to the Frida CLIs with deadlines and capped output; nothing in it or in
+  `crates/engine/src/tools/frida_tools.rs` is simulated, so the "partly simulated" note in
+  STATUS.md describes an earlier revision. Android method bodies likewise decode from DEX in pure
+  Rust (`dex_ops::decode` with the `craft-dex` reader), so JADX is only needed for Java-shaped
+  source, not for a bytecode listing.
+- **Frida, run for real (Windows 11, local device).** `frida-tools` 14.13.2 on frida 17.31.0
+  spawned and attached to a small Rust program whose gate is an exported `check_serial`. An
+  `Interceptor.attach` that reads the argument (`key: "WRONG-KEY"`) and replaces the result
+  (`original: 0, forced: 1`) changed the target's own output from `DENIED` to `GRANTED`.
+  - **Spawn** (`frida_instrument_run`): the target's first check comes back `GRANTED`, and the
+    evidence carries its own `bounded_cli_run` limitation.
+  - **Attach held open**: the CLI's stdin was kept open, so the session stayed attached. The target
+    re-checks once a second and printed `DENIED` for #0–#1 (before the attach), `GRANTED` for every
+    call while attached — one `enter`/`leave` message per call — and `DENIED` again once the CLI
+    closed. That is the difference between "the process was instrumented" and "one bounded run saw
+    a hooked call".
+  - **Two CLI details** cost an hour here: with `-q` and a redirected stdin the CLI exits at once
+    (no attach), and the same attach without `-q` stays connected. A one-shot
+    `frida_instrument_run` cannot hold that window by design, so a long observation has to keep the
+    CLI alive itself.
+  - `adb` was still not run: no device attached.
+
 ## Still partial (known gaps)
 
 - `native_function_pseudocode`, `native_function_study`: imports outside the argument-count table

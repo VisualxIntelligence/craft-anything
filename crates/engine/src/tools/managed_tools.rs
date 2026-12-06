@@ -47,6 +47,17 @@ pub fn specs() -> Vec<ToolSpec> {
             managed_members_list,
         ),
         spec(
+            "managed_method_pseudocode",
+            ".NET method as pseudo-C#",
+            "Render one IL method body as pseudo-C#: expressions folded onto a stack (calls with their arguments and `this`, field reads and writes, arithmetic, casts, array indexing), conditional branches shown as guarded gotos with labels, `return`/`throw` statements, and the signature, locals and unrendered opcodes alongside. Structure (braces, loops, exception regions) is not reconstructed.",
+            "Read what one .NET method does, in something close to C#, without a separate decompiler.",
+            Managed,
+            e,
+            Requires::Nothing,
+            schema_of::<PseudoParams>,
+            managed_method_pseudocode,
+        ),
+        spec(
             "managed_native_calls_list",
             ".NET native calls",
             "Where a .NET assembly crosses into native code: P/Invoke (DllImport) rows with module, entry point, charset, calling convention, SetLastError, best-fit and PreserveSig; internal calls; native-code (mixed-mode) and runtime-implemented methods; UnmanagedCallersOnly and LibraryImport declarations; module references and vtable fixups.",
@@ -147,6 +158,29 @@ pub struct MembersParams {
 
 fn d_rows() -> usize {
     500
+}
+
+/// Parameters of `managed_method_pseudocode`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PseudoParams {
+    /// Absolute path of a .NET assembly (.dll/.exe); the active target when omitted.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Declaring type: full name (`Ns.Type`), nested (`Ns.Outer/Inner` or `Ns.Outer.Inner`) or simple.
+    pub type_name: String,
+    /// IL method name as stored in metadata (`.ctor`, `.cctor`, `Main`, `MoveNext`).
+    pub method_name: String,
+    /// Which same-named method to render, in metadata order.
+    #[serde(default)]
+    pub overload_index: usize,
+    /// Most rendered lines (1–200000).
+    #[serde(default = "d_pseudo_lines")]
+    pub max_lines: usize,
+}
+
+fn d_pseudo_lines() -> usize {
+    2000
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1078,6 +1112,58 @@ fn managed_app_graph_build(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     Ok(ToolOutput::evidence(b.build()?))
 }
 
+fn managed_method_pseudocode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: PseudoParams = parse_params(params)?;
+    if !(1..=200_000).contains(&p.max_lines) {
+        return Err(ToolError::invalid("max_lines must be 1..=200000"));
+    }
+    let input = load(ctx, p.path.as_deref(), MAX_ASSEMBLY)?;
+    let a = open_assembly(&input)?;
+    ctx.report(None, format!("Rendering {}::{} in {}", p.type_name, p.method_name, input.name));
+    let m = dotnet::method_pseudocode(&a, &p.type_name, &p.method_name, p.overload_index, p.max_lines).map_err(|msg| {
+        ToolError::invalid(msg).with_remediation(
+            "List the type's methods with managed_members_list, then pass the type name and the IL method name it shows (`.ctor` for a constructor).",
+        )
+    })?;
+    let shown = m.text.lines().count();
+    let summary = format!(
+        "{}::{} — {}, {} IL bytes, {} instructions, {shown} rendered line(s){}.",
+        m.type_name,
+        m.method,
+        m.signature,
+        m.il_size,
+        m.instructions,
+        if m.complete { "" } else { ", cut at max_lines" }
+    );
+    let mut lims = managed_limitations(&a, &[]);
+    lims.push(Limitation::new(
+        "pseudo_not_decompiled",
+        "Expressions and branch labels only: braces, loops, switch bodies and exception regions are not reconstructed, and locals keep their slot numbers.",
+    ));
+    if !m.unhandled.is_empty() {
+        lims.push(Limitation::new(
+            "unrendered_opcodes",
+            format!("{} opcode(s) have no rendering rule and appear as comments (see unhandled)", m.unhandled.len()),
+        ));
+    }
+    let result = serde_json::to_value(&m).unwrap_or(Value::Null);
+    let ev = builder(
+        ctx,
+        "managed_method_pseudocode",
+        input.subject.clone(),
+        json!({"type_name": m.type_name, "method_name": m.method, "overload_index": p.overload_index}),
+    )
+    .result(result)
+    .summary(summary)
+    .confidence(Confidence::Derived)
+    .authority(Authority::OriginalFiles)
+    .limitations(lims)
+    .coverage(Coverage::complete(m.instructions as u64))
+    .location(Location::new("path", input.path.display().to_string()))
+    .build()?;
+    Ok(ToolOutput::evidence(ev))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::native_common::test_support::{call, call_err, engine_with};
@@ -1392,5 +1478,28 @@ mod tests {
         let r = call(&e, "managed_reconstruction_check", json!({"members": asm, "source_path": dir.path()}));
         let limitations = r["limitations"].as_array().unwrap();
         assert!(limitations.iter().any(|l| l["code"] == "source_read" && l["message"].as_str().is_some_and(|m| m.contains("gitignore"))), "{limitations:?}");
+    }
+
+    /// A .NET method body is folded into pseudo-C#: arguments keep their names, the signature and
+    /// locals come from metadata, and the limitation says structure is not reconstructed.
+    #[test]
+    fn pseudo_c_sharp_renders_a_method_body() {
+        let e = Engine::new(crate::testing::session());
+        let asm = craft_anything_testkit::temp_file("Sample.dll", &fx::managed_assembly(1));
+        let r = call(&e, "managed_method_pseudocode", json!({"path": asm, "type_name": "Sample.Calculator", "method_name": "Add"}));
+        assert_eq!(r["result"]["signature"], json!("int Add(int, int)"), "{r}");
+        assert_eq!(r["result"]["text"], json!("return (a + b);"), "{r}");
+        assert_eq!(r["result"]["il_size"], json!(4), "{r}");
+        let limitations = r["limitations"].as_array().unwrap();
+        assert!(limitations.iter().any(|l| l["code"] == "pseudo_not_decompiled"), "{limitations:?}");
+    }
+
+    /// A type or method that is not there is refused with the names to try instead.
+    #[test]
+    fn pseudo_c_sharp_refuses_an_unknown_method() {
+        let e = Engine::new(crate::testing::session());
+        let asm = craft_anything_testkit::temp_file("Sample.dll", &fx::managed_assembly(1));
+        let r = call_err(&e, "managed_method_pseudocode", json!({"path": asm, "type_name": "Sample.Calculator", "method_name": "Nope"}));
+        assert!(r.message.contains("no method named Nope"), "{r:?}");
     }
 }
