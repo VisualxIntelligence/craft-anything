@@ -179,10 +179,27 @@ if ! codesign --verify --strict --deep --verbose=2 "$MOUNT/Craft Anything.app"; 
   hdiutil_retry detach detach "$MOUNT" >/dev/null || true
   exit 1
 fi
-if [[ "$HAS_CLI" = 1 ]] && ! "$MOUNT/Craft Anything.app/Contents/MacOS/craft-anything-cli" --version; then
-  echo "error: the app in the DMG has no working craft-anything-cli beside its executable" >&2
-  hdiutil_retry detach detach "$MOUNT" >/dev/null || true
-  exit 1
+can_exec_arch() {
+  local host_arch
+  host_arch="$(uname -m)"
+  [[ "$ARCH" = universal || ( "$ARCH" = aarch64 && "$host_arch" = arm64 ) || ( "$ARCH" = x86_64 && "$host_arch" = x86_64 ) ]]
+}
+
+if [[ "$HAS_CLI" = 1 ]]; then
+  if [[ ! -x "$MOUNT/Craft Anything.app/Contents/MacOS/craft-anything-cli" ]]; then
+    echo "error: the app in the DMG has no executable craft-anything-cli beside its executable" >&2
+    hdiutil_retry detach detach "$MOUNT" >/dev/null || true
+    exit 1
+  fi
+  if can_exec_arch; then
+    if ! "$MOUNT/Craft Anything.app/Contents/MacOS/craft-anything-cli" --version; then
+      echo "error: the app in the DMG has no working craft-anything-cli beside its executable" >&2
+      hdiutil_retry detach detach "$MOUNT" >/dev/null || true
+      exit 1
+    fi
+  else
+    echo "==> skipping mounted craft-anything-cli --version (cannot execute $ARCH binary on $(uname -m) host)"
+  fi
 fi
 hdiutil_retry detach detach "$MOUNT" >/dev/null
 if [[ "$NOTARIZE" = 1 ]]; then
@@ -208,12 +225,20 @@ if [[ "$HAS_CLI" = 1 ]]; then
   # notarytool accepts a zip of the bare binary. A bare Mach-O can't carry a stapled ticket, so
   # Gatekeeper looks the notarization up online when a quarantined copy first runs.
   if [[ "$NOTARIZE" = 1 ]]; then notarize "$CLI_ZIP"; fi
-  "$WORK/bin/craft-anything-cli" --version
+  if can_exec_arch; then
+    "$WORK/bin/craft-anything-cli" --version
+  else
+    echo "==> skipping craft-anything-cli --version (cannot execute $ARCH binary on $(uname -m) host)"
+  fi
 else
   warn "apps/craft-anything-cli is not in this workspace: no CLI zip"
   rm -f "$CLI_ZIP"
 fi
 
-"$WORK/bin/craft-anything" --version
+if can_exec_arch; then
+  "$WORK/bin/craft-anything" --version
+else
+  echo "==> skipping craft-anything --version (cannot execute $ARCH binary on $(uname -m) host)"
+fi
 echo "==> done (check the artifacts as shipped with packaging/macos/verify.sh --arch $ARCH)"
 ls -lh "$DIST"/craft-anything*-"$VERSION"-macos-"$ARCH".*
