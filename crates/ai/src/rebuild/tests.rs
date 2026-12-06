@@ -4275,7 +4275,9 @@ fn a_stopped_check_does_not_wait_for_a_busy_session() {
     let holder = std::thread::spawn(move || {
         let _session = engine.session();
         held.send(()).unwrap();
-        let _ = released.recv_timeout(Duration::from_secs(60));
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = released.recv_timeout(Duration::from_secs(60)) {
+            panic!("the session was never released");
+        }
     });
     holding.recv().unwrap();
     Inbox::new(self_check::asks_dir(&ws.root))
@@ -5343,7 +5345,7 @@ fn a_build_says_when_it_waits_for_an_analysis_started_earlier() {
     let d = tempfile::Builder::new().prefix("ca").tempdir().unwrap();
     let (w, rx, ws, program) = waiting_for_another_analysis(d.path(), 3);
     let done = w.prepare_ghidra(&program, &ws.root).expect("deep mode with Ghidra prepares the analysis");
-    let _ = done.recv_timeout(Duration::from_secs(30));
+    assert!(done.recv_timeout(Duration::from_secs(30)).is_ok(), "the analysis reported back");
     let said: Vec<String> = rx
         .try_iter()
         .filter_map(|e| match e {
