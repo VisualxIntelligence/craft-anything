@@ -370,7 +370,7 @@ impl RebuildRun {
                 // continuation and no study kept in this mode) starts a new one.
                 let continuing = opts.continuing || (opts.message.is_none() && kept_without_api.in_mode);
                 if !continuing && !ws.capture_dir().exists() {
-                    let _ = std::fs::remove_file(ws.transcript_path());
+                    crate::fsio::present(std::fs::remove_file(ws.transcript_path()), "Removing", &ws.transcript_path());
                 }
                 Some(hub.start_builder(&entry, opts.beginner, Some(ws.transcript_path()), run_deep, Some(notes::notes_dir(&ws.inbox_dir())))?)
             }
@@ -380,7 +380,7 @@ impl RebuildRun {
         let fresh = opts.message.is_none() || !capture_in_mode(&ws, run_deep);
         let extractor = match extractor_entry {
             Some(e) if fresh && e.config.kind != BackendKind::AgentCli && !clean_room => {
-                let _ = std::fs::remove_file(ws.root.join(EXTRACT_TRANSCRIPT));
+                crate::fsio::present(std::fs::remove_file(ws.root.join(EXTRACT_TRANSCRIPT)), "Removing", &ws.root.join(EXTRACT_TRANSCRIPT));
                 Some((e.config.name.clone(), hub.start_extractor(&e, opts.beginner, Some(ws.root.join(EXTRACT_TRANSCRIPT)))?))
             }
             _ => None,
@@ -859,7 +859,9 @@ impl Worker {
             self.emit(RunEvent::Note { shown: n.shown.clone(), pictures: n.pictures.clone() });
         }
         // A cancelled step can't be reported, but the notes go in either way.
-        let _ = self.step(ws, Step::Build, Status::Building, "Reading what you added…");
+        if self.step(ws, Step::Build, Status::Building, "Reading what you added…").is_err() {
+            log::debug!("the run was cancelled before it reported reading the notes");
+        }
         let attached: Vec<AskedQuestion> = notes.iter().flat_map(|n| n.questions.iter().cloned()).collect();
         // A note taken before the person asked something carries no answer for it; put the
         // remaining ones before the notes so the builder has both in this turn.
@@ -1904,7 +1906,7 @@ fn app_is_empty(ws: &Workspace) -> bool {
 
 /// Whether a folder holds nothing: no files or folders, or no folder at all.
 fn folder_is_empty(dir: &Path) -> bool {
-    std::fs::read_dir(dir).map(|mut entries| entries.next().is_none()).unwrap_or(true)
+    crate::fsio::present(std::fs::read_dir(dir), "Listing", dir).is_none_or(|mut entries| entries.next().is_none())
 }
 
 /// Said when app/ is empty, so a builder that claims it built the project can't hide that nothing
@@ -1928,10 +1930,10 @@ const HANDOFF_CHARS: usize = 16_000;
 /// The builder's session as the project kept it, if it did.
 fn kept_session_bytes(ws: &Workspace) -> Option<Vec<u8>> {
     let path = ws.agent_session_path();
-    if std::fs::metadata(&path).ok()?.len() > MAX_KEPT_SESSION {
+    if crate::fsio::present(std::fs::metadata(&path), "Reading the size of", &path)?.len() > MAX_KEPT_SESSION {
         return None;
     }
-    std::fs::read(path).ok()
+    crate::fsio::present(std::fs::read(&path), "Reading", &path)
 }
 
 /// The kept session as text, for a handoff (a broken byte doesn't lose the rest).
@@ -1973,7 +1975,13 @@ pub fn builder_replacement(cfg: &crate::AiConfig, ws: &Workspace, explicit: Opti
     if project_builder(cfg, ws).is_some() {
         return None;
     }
-    let used = builder_backend(cfg, None).ok()?.config.name;
+    let used = match builder_backend(cfg, None) {
+        Ok(entry) => entry.config.name,
+        Err(e) => {
+            log::debug!("no AI is able to build instead of {saved}: {e}");
+            return None;
+        }
+    };
     (used != saved).then(|| BuilderReplacement { saved: saved.to_string(), used })
 }
 

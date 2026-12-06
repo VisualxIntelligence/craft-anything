@@ -75,7 +75,7 @@ impl Worker {
                 self.step(ws, Step::Study, Status::Inspecting, "Photographing the page and reading its layout…")?;
                 let capture = ws.capture_dir();
                 if capture.exists() {
-                    let _ = std::fs::remove_dir_all(&capture);
+                    crate::fsio::present(std::fs::remove_dir_all(&capture), "Removing", &capture);
                 }
                 // The widths the check compares at, so every picture has its pair.
                 let widths = self.engine.session().settings.build.widths();
@@ -194,7 +194,9 @@ impl Worker {
     fn how_it_works(&mut self, ws: &mut Workspace, url: &str) -> Result<(), ToolError> {
         self.step(ws, Step::Study, Status::Inspecting, "Reading its JavaScript and watching what it does…")?;
         // The routes left the browser on another page; these look at the start page.
-        let _ = self.call("web_site_open", json!({"url": url}));
+        if let Err(e) = self.call("web_site_open", json!({"url": url})) {
+            log::warn!("Opening {url} again failed: {e}");
+        }
         let mut notes = String::from("# How it works\n\nDeep mode: what the site's JavaScript is made of and what its start page did while we watched.\n");
         let looks = [
             ("Its JavaScript", "web_page_js_analyze", json!({"load_source_maps": true})),
@@ -278,7 +280,10 @@ impl Worker {
     /// left out; it never stops the study.
     fn capture_routes(&mut self, ws: &mut Workspace, start: &str, widths: &[u32]) -> Result<(), ToolError> {
         let capture = ws.capture_dir();
-        let read = |dir: &Path| std::fs::read(dir.join("capture.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let read = |dir: &Path| {
+            let path = dir.join("capture.json");
+            crate::fsio::present(std::fs::read(&path), "Reading", &path).and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        };
         let found = read(&capture).unwrap_or(Value::Null);
         let max = self.engine.session().settings.build.max_pages.min(kinds::website::MAX_ROUTES);
         let picked = kinds::website::pick_routes(&found, start, max);

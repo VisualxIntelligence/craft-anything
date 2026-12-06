@@ -106,7 +106,13 @@ impl Fetch for HttpFetch<'_> {
             return v.clone();
         }
         let deadline = std::time::Instant::now() + ASK_TIMEOUT;
-        let v = crate::http::get_json(&self.agent, "the model server", url, self.headers, deadline).ok();
+        let v = match crate::http::get_json(&self.agent, "the model server", url, self.headers, deadline) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                log::debug!("Asking {url} failed: {e}");
+                None
+            }
+        };
         self.seen.borrow_mut().insert(url.to_string(), v.clone());
         v
     }
