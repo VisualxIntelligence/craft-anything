@@ -18,9 +18,10 @@ pub const AGENT_APP_PREAPPROVED_TOOLS: &[&str] = &["rebuild_start", ASSETS_SPEND
 pub const ASSETS_SPENDING_TOOLS: [&str; 2] = ["assets_image_generate", "assets_model_generate"];
 
 /// Tools that merge `config.toml` themselves against the session's current snapshot (`ai_model_set`
-/// via `save_agent_selection`). Skipping the pre-call reload lets them detect stale, damaged or
-/// newer on-disk settings and refuse the save without mutating the session.
-const OWN_SETTINGS_MERGE_TOOLS: &[&str] = &["ai_model_set"];
+/// via `save_agent_selection`, `settings_set` via `read_for_merge_save`). Skipping the pre-call
+/// reload lets them detect stale, damaged or newer on-disk settings and refuse the save without
+/// mutating the session.
+const OWN_SETTINGS_MERGE_TOOLS: &[&str] = &["ai_model_set", "settings_set"];
 pub mod failure_log;
 pub mod feed;
 pub mod inbox;
@@ -1407,18 +1408,91 @@ mod tests {
 
         // Once the app saves and clears its pending edits, following the app clears the run's
         // copied overlay too so later external changes to Chromium are no longer overridden.
+        // Use a different-length path so `(mtime, len)` changes even within the same tick.
         app.session().save_pending_ui_settings().unwrap();
         run.reload_settings_if_changed();
         let mut mcp_session = Session::isolated(dir.path());
         mcp_session.settings = Settings::load_from(&path);
         mcp_session.refresh_settings_stamp();
         Engine::new(mcp_session)
-            .call("settings_set", serde_json::json!({"key": "engines.tools.chromium", "value": "/nowhere/chromium-c"}), CallOptions::new(Caller::Mcp))
+            .call("settings_set", serde_json::json!({"key": "engines.tools.chromium", "value": "/nowhere/chromium-c-external"}), CallOptions::new(Caller::Mcp))
             .unwrap();
         let busy_app_again = app.session();
         run.reload_settings_if_changed();
-        assert_eq!(run.session().settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/chromium-c")));
+        assert_eq!(run.session().settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/chromium-c-external")));
         drop(busy_app_again);
+    }
+
+    /// `settings_set` on a child run carrying a stale copied pending UI overlay must merge only
+    /// the requested key onto the current `config.toml` on disk, preserving external changes to
+    /// other fields while keeping the pending overlay and runtime-only flags in memory.
+    #[test]
+    fn child_run_settings_set_does_not_clobber_external_disk_change_with_stale_overlay() {
+        use std::path::PathBuf;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::isolated(dir.path());
+        s.settings.deep_mode = true;
+        s.settings.engines.only_configured = true;
+        s.settings.theme = "system".into();
+        s.settings.engines.tools.chromium = Some(PathBuf::from("/nowhere/chromium-a"));
+        s.settings.save_to(&s.settings_path()).unwrap();
+        s.refresh_settings_stamp();
+        let path = s.settings_path();
+        let app = Engine::shared(s, Vec::new());
+
+        // User edits Chromium in the UI (pending); child run follows and copies that overlay.
+        {
+            let mut app_s = app.session();
+            let base = app_s.settings.clone();
+            let mut edited = base.clone();
+            edited.engines.tools.chromium = Some(PathBuf::from("/nowhere/chromium-b"));
+            app_s.record_ui_edits(&base, &edited);
+        }
+        let run = app.for_a_run(|| Session::isolated(dir.path()));
+        assert_eq!(run.session().settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/chromium-b")));
+
+        // App saves and clears its own pending edit, while the child run still holds the stale copy.
+        app.session().save_pending_ui_settings().unwrap();
+
+        // An external writer changes `engines.tools.chromium` on disk.
+        let mut mcp_session = Session::isolated(dir.path());
+        mcp_session.settings = Settings::load_from(&path);
+        mcp_session.refresh_settings_stamp();
+        Engine::new(mcp_session)
+            .call("settings_set", serde_json::json!({"key": "engines.tools.chromium", "value": "/nowhere/chromium-external"}), CallOptions::new(Caller::Mcp))
+            .unwrap();
+
+        // While the parent app is busy, the child run reloads disk (re-applying its stale chromium
+        // overlay in memory) and then calls `settings_set` for `theme` only.
+        let busy_app = app.session();
+        run.reload_settings_if_changed();
+        assert_eq!(run.session().settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/chromium-b")));
+
+        run.call("settings_set", serde_json::json!({"key": "theme", "value": "studio"}), CallOptions::new(Caller::Agent)).unwrap();
+
+        // Disk keeps the external chromium path and gets the new theme.
+        let on_disk = Settings::load_from(&path);
+        assert_eq!(on_disk.engines.tools.chromium, Some(PathBuf::from("/nowhere/chromium-external")));
+        assert_eq!(on_disk.theme, "studio");
+
+        // In memory, `publish_saved_settings` kept the pending overlay and runtime-only flags.
+        {
+            let run_s = run.session();
+            assert_eq!(run_s.settings.theme, "studio");
+            assert_eq!(run_s.settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/chromium-b")));
+            assert!(run_s.settings.engines.only_configured);
+        }
+
+        // Malformed or newer-version `config.toml` on disk is refused without mutating disk or session.
+        let before = run.session().settings.clone();
+        let newer = "version = 99\ntheme = \"studio-light\"\nfuture_flag = true\n";
+        std::fs::write(&path, newer).unwrap();
+        let err = run.call("settings_set", serde_json::json!({"key": "language", "value": "fr"}), CallOptions::new(Caller::Agent)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadSettings);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+        assert_eq!(run.session().settings, before);
+        drop(busy_app);
     }
 
     #[test]

@@ -437,6 +437,99 @@ impl PendingUiEdits {
         }
         Ok(merged)
     }
+
+    /// Defer only these pending UI edits to `config.pending.toml` without touching `config.toml`.
+    /// Startup recovery merges them onto the latest `config.toml` on disk so unrelated external
+    /// edits survive even when `config.toml` could not be read at shutdown.
+    pub fn defer_save_to(&self, path: &Path, guard: &Settings) -> Result<(), ToolError> {
+        if let Some(why) = &guard.not_loaded {
+            return Err(ToolError::new(ErrorCode::BadSettings, format!("Settings weren't saved: {why}, so these are defaults standing in for it."))
+                .with_remediation("Nothing was written. Make that file readable or move it aside, then start Craft Anything again."));
+        }
+        if guard.version > SETTINGS_VERSION {
+            return Err(ToolError::new(
+                ErrorCode::BadSettings,
+                format!("{} was written by a newer Craft Anything (version {}), so this one doesn't change it.", path.display(), guard.version),
+            )
+            .with_remediation("Update Craft Anything to change settings, or move config.toml aside to start fresh. Nothing was written."));
+        }
+        let deferred = DeferredPendingEdits::from_edits(self);
+        let text = toml::to_string_pretty(&deferred).map_err(|e| ToolError::new(ErrorCode::BadSettings, e.to_string()))?;
+        let pending_path = path.with_extension("pending.toml");
+        if let Some(dir) = pending_path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
+            craft_anything_platform::fs::set_private_dir(dir)?;
+        }
+        craft_anything_platform::write_atomic_private(&pending_path, text.as_bytes())
+    }
+}
+
+/// Non-integer `version` marker for a deferred `PendingUiEdits` patch in `config.pending.toml`.
+/// Older builds expect an integer `version` in `read_settings` and refuse this file cleanly
+/// instead of deserializing defaults over `config.toml`.
+const PENDING_EDITS_FORMAT: &str = "pending-edits";
+
+/// Wire format for a deferred `PendingUiEdits` patch stored in `config.pending.toml`.
+/// Field order keeps scalars and arrays before tables/arrays-of-tables for TOML serialization.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeferredPendingEdits {
+    version: String,
+    settings_version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    clear: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    mcp_plugin_enabled: std::collections::BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    wasm_plugin_enabled: std::collections::BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    set: Vec<DeferredFieldSet>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeferredFieldSet {
+    path: Vec<String>,
+    value: toml::Value,
+}
+
+impl DeferredPendingEdits {
+    fn from_edits(edits: &PendingUiEdits) -> Self {
+        let mut set = Vec::new();
+        let mut clear = Vec::new();
+        for (path, value) in &edits.fields {
+            match value {
+                Some(v) => set.push(DeferredFieldSet { path: path.clone(), value: v.clone() }),
+                None => clear.push(path.clone()),
+            }
+        }
+        Self {
+            version: PENDING_EDITS_FORMAT.to_string(),
+            settings_version: SETTINGS_VERSION,
+            clear,
+            mcp_plugin_enabled: edits.mcp_plugin_enabled.clone(),
+            wasm_plugin_enabled: edits.wasm_plugin_enabled.clone(),
+            set,
+        }
+    }
+
+    fn into_pending_ui_edits(self) -> Result<PendingUiEdits, ToolError> {
+        let valid_path = |path: &[String]| !path.is_empty() && !path.iter().any(String::is_empty) && !matches!(path[0].as_str(), "version" | "ai");
+        let mut fields = std::collections::BTreeMap::new();
+        for entry in self.set {
+            if !valid_path(&entry.path) {
+                return Err(ToolError::new(ErrorCode::BadSettings, format!("Invalid pending edit path {:?}.", entry.path)));
+            }
+            fields.insert(entry.path, Some(entry.value));
+        }
+        for path in self.clear {
+            if !valid_path(&path) {
+                return Err(ToolError::new(ErrorCode::BadSettings, format!("Invalid pending clear path {path:?}.")));
+            }
+            fields.insert(path, None);
+        }
+        Ok(PendingUiEdits { fields, mcp_plugin_enabled: self.mcp_plugin_enabled, wasm_plugin_enabled: self.wasm_plugin_enabled })
+    }
 }
 
 fn only_mcp_enabled_changes(base: &[crate::plugins::McpPlugin], edited: &[crate::plugins::McpPlugin]) -> Option<Vec<(String, bool)>> {
@@ -845,8 +938,9 @@ impl Settings {
         }
     }
 
-    /// Recover a deferred snapshot only when both files are readable and supported. Leave the
-    /// sidecar intact on failure, and remove it only after the merged settings are saved.
+    /// Recover a deferred snapshot or pending UI edit patch only when both files are readable and
+    /// supported. Leave the sidecar intact on failure, and remove it only after the merged
+    /// settings are saved.
     fn recover_pending(path: &Path) -> Result<(), ToolError> {
         let pending_path = path.with_extension("pending.toml");
         let text = match std::fs::read_to_string(&pending_path) {
@@ -855,15 +949,38 @@ impl Settings {
             Err(e) => return Err(ToolError::io(pending_path.display(), e)),
         };
         let bad_settings = |e: String| ToolError::new(ErrorCode::BadSettings, e);
-        let mut pending = read_settings(&text).map_err(bad_settings)?;
-        let current = match std::fs::read_to_string(path) {
-            Ok(text) => read_settings(&text).map_err(bad_settings)?,
+        let read_current = || match std::fs::read_to_string(path) {
+            Ok(text) => read_settings(&text).map_err(bad_settings),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => match link_without_target(path) {
-                None => Settings::default(),
-                Some(why) => return Err(bad_settings(why)),
+                None => Ok(Settings::default()),
+                Some(why) => Err(bad_settings(why)),
             },
-            Err(e) => return Err(ToolError::io(path.display(), e)),
+            Err(e) => Err(ToolError::io(path.display(), e)),
         };
+        let table: toml::Table = toml::from_str(&text).map_err(|e| bad_settings(e.to_string()))?;
+        if table.get("version").and_then(toml::Value::as_str) == Some(PENDING_EDITS_FORMAT) {
+            let settings_version = match table.get("settings_version") {
+                Some(v) => v
+                    .as_integer()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| bad_settings(format!("its settings_version ({v}) isn't a whole number")))?,
+                None => return Err(bad_settings("pending edits file is missing settings_version".into())),
+            };
+            if settings_version > SETTINGS_VERSION {
+                return Err(ToolError::new(ErrorCode::BadSettings, "Update Craft Anything to recover settings saved by a newer version."));
+            }
+            let deferred: DeferredPendingEdits = table.try_into().map_err(|e: toml::de::Error| bad_settings(e.to_string()))?;
+            let edits = deferred.into_pending_ui_edits()?;
+            let current = read_current()?;
+            if current.version > SETTINGS_VERSION {
+                return Err(ToolError::new(ErrorCode::BadSettings, "Update Craft Anything to recover settings saved by a newer version."));
+            }
+            let merged = edits.apply_to(&current)?;
+            merged.save_to(path)?;
+            return Self::discard_pending(path);
+        }
+        let mut pending = read_settings(&text).map_err(bad_settings)?;
+        let current = read_current()?;
         if current.version > SETTINGS_VERSION || pending.version > SETTINGS_VERSION {
             return Err(ToolError::new(ErrorCode::BadSettings, "Update Craft Anything to recover settings saved by a newer version."));
         }
@@ -1847,5 +1964,81 @@ default = "Claude Code"
         // Newer-version regular file appeared -> retried once and refused with BadSettings.
         let err = run_race(b"version = 99\nlanguage = \"ja\"\n").unwrap_err();
         assert_eq!(err.code, ErrorCode::BadSettings);
+    }
+
+    /// Deferring a `PendingUiEdits` patch preserves unrelated external edits (including non-AI
+    /// fields) on startup recovery, round-trips cleared optional fields and plugin toggles,
+    /// refuses unsupported/forbidden sidecars, and is rejected by older builds' `read_settings`.
+    #[test]
+    fn deferred_pending_ui_edits_patch_preserves_external_fields_on_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let pending_path = path.with_extension("pending.toml");
+        let plugin = |id: &str, enabled: bool| crate::plugins::McpPlugin {
+            id: id.into(),
+            name: None,
+            command: format!("{id}-mcp"),
+            args: Vec::new(),
+            env: Default::default(),
+            cwd: None,
+            url: None,
+            headers: Default::default(),
+            enabled,
+            consent: true,
+        };
+
+        let mut base = Settings { language: "en".into(), theme: "system".into(), ui_scale: Some(1.5), ..Settings::default() };
+        base.plugins.mcp.push(plugin("alpha", true));
+        let mut edited = base.clone();
+        edited.language = "fr".into();
+        edited.ui_scale = None;
+        edited.plugins.mcp[0].enabled = false;
+
+        let mut pending = PendingUiEdits::default();
+        pending.record_diff(&base, &edited).unwrap();
+        pending.defer_save_to(&path, &edited).unwrap();
+        let sidecar_text = std::fs::read_to_string(&pending_path).unwrap();
+
+        // Older builds calling `read_settings` refuse the non-integer marker instead of applying defaults.
+        assert!(read_settings(&sidecar_text).is_err(), "older builds must refuse pending-edits sidecars");
+
+        // External writer updates theme, AI table, and adds plugin B on disk before recovery.
+        let mut external = base.clone();
+        external.theme = "studio".into();
+        external.ai.insert("default".into(), toml::Value::String("Latest".into()));
+        external.plugins.mcp.push(plugin("beta", true));
+        external.save_to(&path).unwrap();
+
+        // Newer-version config.toml is never overwritten by a pending-edits sidecar.
+        let newer = "version = 99\ntheme = \"studio\"\n";
+        std::fs::write(&path, newer).unwrap();
+        assert_eq!(Settings::recover_pending(&path).unwrap_err().code, ErrorCode::BadSettings);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+        assert!(pending_path.exists());
+
+        // Restore valid external config and verify recovery merges only the deferred edits.
+        external.save_to(&path).unwrap();
+        Settings::recover_pending(&path).unwrap();
+        let recovered = Settings::load_from(&path);
+        assert_eq!(recovered.language, "fr");
+        assert_eq!(recovered.ui_scale, None);
+        assert_eq!(recovered.theme, "studio", "external non-AI edit survives deferred patch recovery");
+        assert_eq!(recovered.ai, external.ai);
+        assert_eq!(recovered.plugins.mcp.len(), 2);
+        assert!(!recovered.plugins.mcp[0].enabled);
+        assert!(recovered.plugins.mcp[1].enabled);
+        assert!(!pending_path.exists());
+
+        // Newer-version or forbidden-path pending-edits sidecars are refused cleanly.
+        let original = std::fs::read_to_string(&path).unwrap();
+        for bad in [
+            "version = \"pending-edits\"\nsettings_version = 999\n",
+            "version = \"pending-edits\"\nsettings_version = 3\n[[set]]\npath = [\"ai\", \"default\"]\nvalue = \"x\"\n",
+        ] {
+            std::fs::write(&pending_path, bad).unwrap();
+            assert_eq!(Settings::recover_pending(&path).unwrap_err().code, ErrorCode::BadSettings);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&pending_path).unwrap(), bad);
+        }
     }
 }

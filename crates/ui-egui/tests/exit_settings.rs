@@ -512,6 +512,32 @@ fn exit_save_defers_on_recoverable_io_error_and_refuses_newer_version() {
         assert_eq!(recovered.language, "fr");
         assert_eq!(recovered.theme, "studio", "external disk edit survives merged deferral");
         assert!(!pending_path.exists());
+
+        // Exclusive lock (`share_mode(0)`): even reading `config.toml` fails at exit, matching the
+        // Unix `0o000` read-error path. External edits must still survive deferred recovery.
+        let mut s3 = Session::isolated(&dir);
+        s3.settings = Settings::load_from(&path);
+        s3.settings.engines.only_configured = true;
+        s3.refresh_settings_stamp();
+        let engine3 = Engine::shared(s3, Vec::new());
+        let hub3 = Arc::new(AiHub::with_stores(engine3.clone(), path.clone(), KeyStore::file_only(dir.join("keys.toml"))));
+        let mut app3 = CraftApp::new(engine3, hub3);
+        app3.headless = true;
+
+        let mut external2 = Settings::load_from(&path);
+        external2.theme = "studio-light".into();
+        external2.save_to(&path).unwrap();
+        app3.settings.language = "de".into();
+        app3.settings_changed();
+
+        let held_excl = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        app3.on_exit();
+        assert!(pending_path.exists(), "recoverable read error at exit must write pending sidecar");
+        drop(held_excl);
+        let recovered2 = Settings::load();
+        assert_eq!(recovered2.language, "de");
+        assert_eq!(recovered2.theme, "studio-light", "external disk edit survives read-error deferral");
+        assert!(!pending_path.exists());
     }
     #[cfg(unix)]
     {
@@ -526,6 +552,7 @@ fn exit_save_defers_on_recoverable_io_error_and_refuses_newer_version() {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let recovered = Settings::load();
         assert_eq!(recovered.language, "fr");
+        assert_eq!(recovered.theme, "studio", "external disk edit survives deferred recovery");
         assert!(!pending_path.exists());
     }
 }

@@ -257,7 +257,7 @@ impl Session {
 
     /// Copy runtime-only flags (`engines.only_configured`, `not_loaded`) from `self.settings`
     /// onto `settings` so comparisons and reloads preserve session-local flags.
-    fn with_runtime_flags(&self, mut settings: Settings) -> Settings {
+    pub(crate) fn with_runtime_flags(&self, mut settings: Settings) -> Settings {
         settings.engines.only_configured = self.settings.engines.only_configured;
         settings.not_loaded.clone_from(&self.settings.not_loaded);
         settings
@@ -311,28 +311,30 @@ impl Session {
     /// clearing the pending record. A malformed, unreadable, or newer-version file is never
     /// overwritten.
     pub fn save_pending_ui_settings(&mut self) -> Result<(), ToolError> {
-        self.save_pending_ui_settings_for_exit().map_err(|(e, _)| e)
-    }
-
-    /// Like [`Session::save_pending_ui_settings`], but also returns the merged snapshot when the
-    /// disk read and merge succeeded and only writing `config.toml` failed, so shutdown can
-    /// durably defer the merged settings on recoverable I/O errors without losing external edits.
-    pub fn save_pending_ui_settings_for_exit(&mut self) -> Result<(), (ToolError, Option<Box<Settings>>)> {
         if self.pending_ui_edits.is_empty() {
             return Ok(());
         }
         let path = self.settings_path();
-        let disk = crate::settings::read_for_merge_save(&path, &self.settings).map_err(|e| (e, None))?;
+        let disk = crate::settings::read_for_merge_save(&path, &self.settings)?;
         let disk = self.with_runtime_flags(disk);
-        let merged = self.pending_ui_edits.apply_to(&disk).map_err(|e| (e, None))?;
-        if let Err(e) = merged.save_to(&path) {
-            return Err((e, Some(Box::new(merged))));
-        }
+        let merged = self.pending_ui_edits.apply_to(&disk)?;
+        merged.save_to(&path)?;
         self.drop_site_browser_if_chromium_changed(&merged);
         self.settings = merged;
         self.pending_ui_edits.clear();
         self.refresh_settings_stamp();
         Ok(())
+    }
+
+    /// Defer this session's pending UI edits to `config.pending.toml` for startup recovery when
+    /// saving to `config.toml` failed with a recoverable I/O error at exit. Startup recovery
+    /// merges only these pending edits onto the latest `config.toml` on disk so unrelated external
+    /// edits survive even when `config.toml` could not be read at shutdown.
+    pub fn defer_pending_ui_settings(&self) -> Result<(), ToolError> {
+        if self.pending_ui_edits.is_empty() {
+            return Ok(());
+        }
+        self.pending_ui_edits.defer_save_to(&self.settings_path(), &self.settings)
     }
 
     /// Replace `self.settings` and `self.settings_stamp`, preserving runtime-only flags and any

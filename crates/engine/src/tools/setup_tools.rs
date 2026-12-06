@@ -642,12 +642,12 @@ pub fn with_setting(settings: &Settings, key: &str, value: Value) -> Result<Sett
 
 fn settings_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: SetParams = parse_params(params)?;
-    let next = with_setting(&ctx.session.settings, &p.key, p.value)?;
     let path = ctx.session.settings_path();
+    let base = crate::settings::read_for_merge_save(&path, &ctx.session.settings)?;
+    let base = ctx.session.with_runtime_flags(base);
+    let next = with_setting(&base, &p.key, p.value)?;
     next.save_to(&path)?;
-    ctx.session.drop_site_browser_if_chromium_changed(&next);
-    ctx.session.settings = next;
-    ctx.session.refresh_settings_stamp();
+    ctx.session.publish_saved_settings(next);
     Ok(ToolOutput::Value(json!({"set": p.key, "path": path.display().to_string()})))
 }
 

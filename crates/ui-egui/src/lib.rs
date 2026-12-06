@@ -2902,7 +2902,7 @@ impl eframe::App for CraftApp {
                     session.label("Save settings on exit");
                     self.push_ui_settings(&mut session);
                     let path = session.settings_path();
-                    match session.save_pending_ui_settings_for_exit() {
+                    match session.save_pending_ui_settings() {
                         Ok(()) => {
                             self.adopt_settings(session.settings.clone());
                             self.seen_settings_rev = session.settings_rev();
@@ -2913,13 +2913,12 @@ impl eframe::App for CraftApp {
                                 log::error!("Couldn't discard superseded settings on exit: {}", e.message);
                             }
                         }
-                        Err((e, merged)) => {
+                        Err(e) => {
                             log::error!("Couldn't save settings on exit: {}", e.message);
-                            if e.code != craft_anything_engine::evidence::ErrorCode::BadSettings {
-                                let deferred = merged.as_deref().unwrap_or(&session.settings);
-                                if let Err(defer_err) = deferred.defer_save_to(&path) {
-                                    log::error!("Couldn't keep pending settings on exit: {}", defer_err.message);
-                                }
+                            if e.code != craft_anything_engine::evidence::ErrorCode::BadSettings
+                                && let Err(defer_err) = session.defer_pending_ui_settings()
+                            {
+                                log::error!("Couldn't keep pending settings on exit: {}", defer_err.message);
                             }
                         }
                     }
