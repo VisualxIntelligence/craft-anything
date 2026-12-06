@@ -103,3 +103,32 @@ fn utf16_text_keeps_the_source_byte_limit() {
         assert_eq!(rows.rows[0].values[0], CellValue::Text { text: "文".repeat(2048), truncated: true });
     }
 }
+
+/// A column added with `DEFAULT -'1e3λ'` reads -1 for an older row in a UTF-16 database, as SQLite
+/// 3.45.3 and 3.50.4 do (its number scan keeps only the integer prefix of text holding a character
+/// past U+00FF there), and -1000 in a UTF-8 one.
+#[test]
+fn signed_quoted_default_reads_like_sqlite_in_each_text_encoding() {
+    let sql = "CREATE TABLE t(value TEXT, v INT DEFAULT -'1e3\u{3bb}', w INT DEFAULT -'1e3\u{e9}')";
+    for (encoding, wide) in [(1u32, -1000), (2, -1), (3, -1)] {
+        let mut bytes = vec![0; PAGE * 2];
+        bytes[..16].copy_from_slice(b"SQLite format 3\0");
+        bytes[16..18].copy_from_slice(&(PAGE as u16).to_be_bytes());
+        bytes[18..20].copy_from_slice(&[1, 1]);
+        bytes[21..24].copy_from_slice(&[64, 32, 32]);
+        bytes[28..32].copy_from_slice(&2u32.to_be_bytes());
+        bytes[44..48].copy_from_slice(&4u32.to_be_bytes());
+        bytes[56..60].copy_from_slice(&encoding.to_be_bytes());
+        let schema = record(&[text("table", encoding), text("t", encoding), text("t", encoding), (1, vec![2]), text(sql, encoding)]);
+        leaf(&mut bytes[..PAGE], 100, false, schema);
+        // A row written before `v` and `w` were added holds only `value`.
+        leaf(&mut bytes[PAGE..], 0, false, record(&[text("old", encoding)]));
+        let rows = SqliteDb::parse(&bytes).unwrap().read_rows(2, 0, 10);
+        assert!(rows.notes.is_empty(), "{:?}", rows.notes);
+        assert_eq!(
+            rows.rows[0].values,
+            vec![CellValue::Text { text: "old".into(), truncated: false }, CellValue::Int(wide), CellValue::Int(-1000)],
+            "encoding {encoding}"
+        );
+    }
+}
