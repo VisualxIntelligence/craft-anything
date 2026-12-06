@@ -352,6 +352,9 @@ The AppImage carries the CLI too: run `<AppImage> --cli <command>` (for example
 
 ### FreeBSD
 
+The current minimum supported FreeBSD version is 15.1. Current prebuilt archives
+are built against FreeBSD 15.1-STABLE; older FreeBSD versions are not supported.
+
 | Build | File |
 |---|---|
 | x86_64 | `craft-anything-<ver>-freebsd-x86_64.tar.gz` |

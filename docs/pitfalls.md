@@ -266,6 +266,12 @@ request with the next scripted reply, so when the agent began asking the server 
 window before the first chat, that question took the chat's reply. A stand-in says which requests
 it was scripted for and answers anything else as a real server that doesn't know would.
 
+**A test's AIs in the session but not in the hub's file.** The role-save smoke test put its
+backends in the engine session but not in the hub's own config file. A save that ran while a
+frame held the session fell back to that file, dropped the builder and failed the test once in CI.
+When a fixture writes AI settings a worker's `save_config` reads back, save them to the hub too,
+and cover the busy fallback with a deterministic test.
+
 ## Building and running
 
 **A documentation edit rebuilt dependencies in a separate cache.** A sequential review follow-up
@@ -549,6 +555,18 @@ so it was never disassembled, nothing referred to the next table and the bound t
 entries. When a fix leans on what an analysis found, ask whether the thing being fixed is why it
 found nothing, and run it on a real program, not only on one built for the test.
 
+**A deadline that dropped a whole result.** `detect_all` waited 1.5 s for its parts and left out any part
+that was late. The agent search made one check per `PATH` folder, name and file ending for each of 14
+programs, about 15,000 in all. A failed check cost 100-200 µs on the system drive of one Windows PC (likely its real-time
+antivirus and file-system filter drivers) and 26 µs on another with a similar `PATH`: the scan took 1.2-2.6 s on
+the first and 0.35 s on the second, so Claude Code and Copilot were not offered on the first and nothing said why
+(a user name with spaces was blamed first, wrongly). A limit that holds while the work grows with the person's
+machine fails for the people with the most set up. When a part has a deadline, find what its work grows with (here
+the length of `PATH` and the cost of one file check) and cut that work, not raise the limit; tell the person when a
+part was left out; and test with a long `PATH`, not a short one. A folder listing used to skip checks may only rule
+a file out, never decide a match, and every case it can't speak for (an unreadable folder, a non-ASCII name, a
+folder over its limit) goes back to the check. Not run on macOS or Linux.
+
 **A bridge that didn't compile.** A helper in the Ghidra bridge was named like a public
 `GhidraScript` method, so Ghidra refused the script and the run only said the bridge stopped.
 Compile the `.java` against Ghidra's jars (`javac -proc:none -cp <Ghidra/**/lib/*.jar>`) before a
@@ -563,6 +581,16 @@ reads files itself (`pending`, `secrets`, `layers`, `locks`, `tools --check`…)
 at the wrong tree (the cargo commands `ci` runs use the folder they're started in). Give every
 worktree its own `CARGO_TARGET_DIR`, and rebuild `xtask` (or delete it from `target/`) after
 sharing one.
+
+**A window moved from outside waits for its program.** A helper lowered each new window of a
+check's program to the bottom, and the window still sat on top for half a second: `SetWindowPos`
+on another program's window waits for that program's UI thread, which was busy starting its
+graphics device while the window already showed. The PowerShell steps around it hid this at first
+(`Get-Process` takes half a second the first time; the console reader's `ReadLineAsync` blocks in
+Windows PowerShell). Time a helper against the real program with a timeline, not a start-to-end
+check; queue moves of another program's window (`SWP_ASYNCWINDOWPOS`) and act on a window whose
+program answers (the person's) when it can't wait; keep a helper's work in compiled code once it's
+ready.
 
 **A helper stopped only by a destructor.** The keep-awake helper was stopped when its guard was
 dropped; closing the desktop app during a build ended the process without dropping it, and the
@@ -873,6 +901,20 @@ wins, and the builder followed the later, more specific line; the app, the build
 followed the stack picked at the start too. Say that the person's words come first and phrase a
 default as one ("unless their request says otherwise"); let what acts on the result (checks,
 Play, the recorded stack) look at what was built, not at what was planned.
+
+A game default that names only an engine (`--build-with rust` becomes "Rust + macroquad") is still
+a default, but it kept its name because `game::Builder::from_stack` says it is a game engine: the
+guard that keeps Unity, Unreal and Godot for their editors applied to Rust, whose game library has
+no editor to keep. Let a Rust game default follow the Rust library the build wrote in Cargo.toml,
+and keep `used_in`'s package.json-only rule for every named stack so a leftover Cargo.toml can't
+replace one (#1398).
+
+A Cargo library can be declared only for the build target (`[target.'cfg(windows)'.dependencies]`,
+or a target triple). Read the tables the host selects as well as `[dependencies]`, and leave the
+ones for another target out so their libraries aren't taken for installed. `target_env` can be
+the empty string (macOS, for one), and `target_abi` names the ABI (`""` on most targets, `eabihf`
+or `eabi` on embedded ones, `macabi` for Mac Catalyst); read both as known keys so an ABI-gated
+library counts.
 
 **More than one way to build the engine.** The CLI's `commands` listing built its own engine
 from default settings, so it missed the plugins (and the person's settings) every other command
@@ -1186,6 +1228,36 @@ The same check split the command at every space, quotes included, so `"…/MyGam
 began with the project's path and went through; it had been noted as "only refuses too much"
 without trying a folder named like the project. Read arguments as the shell does, and test a
 path rule with the folder beside the target, not only the target.
+
+**A path read as outside before its `cd`.** Auto mode's delete check treated every `..` as
+outside, so `cd app && rm -r ../reports/<run>` (the project's own folder) was refused even though
+the shell runs it from app/. Resolve relative paths where the command would run them, but only
+after a plain leading `cd` — the very first command, or after other plain `cd`s — followed by a
+separate path and with no `,` `;` `=` after it; a `..` anywhere else keeps the old, stricter
+reading. Refuse the project folder itself when a full or climbing path reaches it, and follow links
+before comparing paths. Resolve from the folder the command will run in — a build command runs in
+app/, not the project root. Recheck a build command's delete just before it runs, but only when the
+first check found no outside delete; nothing is rechecked between commands in a shell chain, and
+this is not a security boundary for programs running with the person's permissions.
+
+Only a `cd` the guard can follow is followed: `\cd`, `builtin cd`, `command cd`, `eval`,
+`source`/`.`, `env`, `trap`, aliases, quoted and assignment-prefixed forms, `time`/`!`, cmd's caret,
+glued `cd..`/`cd\`/`cd,\Windows`/`cd"\Windows"`, a `cd` after another command, a cross-drive cmd
+`cd`, `shopt`/`autocd`/`cdable_vars`, and shell or PowerShell function/alias definitions change
+the folder too. A link swapped in before the `cd` is refused because the `cd` is then no longer
+first, and a `..` is only resolved while every command before the delete was a plain `cd`: a
+`mv`/`ln` between the `cd` and the delete makes the folder unknown.
+When the folder is unknown, refuse every relative delete, not only `..` ones: `builtin cd &&
+rm -rf Documents` deletes in `$HOME`. Without a move, keep main's behaviour for a relative delete
+without `..`, even with `;`, `|`, `(`, `^`, a lone `&` or no workspace. A shell name as an operand
+(`rm -f bash`) is not a nested shell; one launched (`bash -c …`) with a delete is refused, not
+parsed. Follow `cd` targets, path operands and `.` through links before comparing; a quoted path
+with spaces stays a path, a quoted or escaped delete name (`r\m`, `"rm"`) still names a delete,
+cmd's caret can spell either, and glob operands are refused. Test the project's own folder, a path
+past it, the root through `.`/`./` and a link, the temp folder, a link out, a quoted path with
+spaces, a link swapped before a `cd`, ordinary separator deletes, a shell name as an operand, an
+unexpanded `$VAR`/`%VAR%` target, a `CDPATH` assignment, an attached `&`, a grouped command, a
+relative delete after each mover, and each spelling of `cd` and of the delete command.
 
 **A filter written for one kind of text, run on another.** The stand-in's secret scan was written for
 API answers, then also ran on recorded scripts: `this.token=t` became `[dropped]` and the scripts

@@ -10,7 +10,9 @@ use crate::inbox::Inbox;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use crate::tools::interaction_tools::{Verdict, ask_approval, inbox, inside, resolve, workspace_of};
 use crate::workspace::{AssetRecord, Workspace};
-use craft_anything_engines::assets::{AssetProvider, AssetProviders, AssetRequest, Catalogue, Generated, ImageModel, Shape, about_usd, comfyui, fal, usd};
+use craft_anything_engines::assets::{
+    AssetProvider, AssetProviders, AssetRequest, BILLED, Catalogue, Generated, ImageModel, Shape, about_usd, comfyui, fal, usd,
+};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -260,6 +262,30 @@ fn keep(ws: &Workspace, path: &Path, rel: &str, kind: &str, made_from: &str, g: 
     })
 }
 
+/// A generation that failed after the service made it or may have (`details.billed`): its estimate
+/// is listed with no file, so the budget counts what may have been charged. The generation's error
+/// stays the error; if the listing can't be written, it says the budget doesn't count the charge.
+fn charge_if_billed(ws: &Workspace, kind: &str, made_from: &str, estimate: f64, mut e: ToolError) -> ToolError {
+    let billed = e.details.as_ref().and_then(|d| d.get(BILLED)).and_then(Value::as_str);
+    if matches!(billed, Some("yes" | "maybe"))
+        && let Err(not_listed) = ws.record_asset(AssetRecord {
+            file: String::new(),
+            kind: kind.into(),
+            prompt: made_from.chars().take(1000).collect(),
+            cost_usd: estimate,
+            at_ms: crate::inbox::now_ms(),
+        })
+    {
+        e.message = format!(
+            "{} Its estimated cost ({}) couldn't be counted against the project's asset budget: {}",
+            e.message.trim_end(),
+            usd(estimate),
+            not_listed.message
+        );
+    }
+    e
+}
+
 fn summary(ws: &Workspace, saved: &str, cost: f64, extra: Value) -> ToolOutput {
     let spent = ws.assets_spent();
     let mut v =
@@ -296,9 +322,10 @@ fn assets_image_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let req = AssetRequest::Image { model, prompt, shape };
     let provider = j.providers.for_request(&req)?;
     let key = j.key(provider.as_ref())?;
-    within_budget(ctx, &j.inbox, &mut j.ws, provider.estimate(&req)?)?;
+    let estimate = provider.estimate(&req)?;
+    within_budget(ctx, &j.inbox, &mut j.ws, estimate)?;
     ctx.report(None, "Making a picture…");
-    let g = provider.generate(&key, &req)?;
+    let g = provider.generate(&key, &req).map_err(|e| charge_if_billed(&j.ws, "image", prompt, estimate, e))?;
     keep(&j.ws, &path, &rel, "image", prompt, &g)?;
     Ok(summary(&j.ws, &rel, g.cost_usd, json!({})))
 }
@@ -321,7 +348,8 @@ fn assets_model_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let model_req = AssetRequest::Model3d { model, image_url: "", textured, faces };
     let provider = j.providers.for_request(&model_req)?;
     let key = j.key(provider.as_ref())?;
-    let mut estimate = provider.estimate(&model_req)?;
+    let model_estimate = provider.estimate(&model_req)?;
+    let mut estimate = model_estimate;
     // From a prompt, a picture is made first: with the picture model chosen in Settings.
     let mut picture_maker = None;
     if from_prompt {
@@ -330,8 +358,9 @@ fn assets_model_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         let picture_req = AssetRequest::Image { model: image_model, prompt: &p.prompt, shape: Shape::Square };
         let picture_provider = j.providers.for_request(&picture_req)?;
         let picture_key = j.key(picture_provider.as_ref())?;
-        estimate += picture_provider.estimate(&picture_req)?;
-        picture_maker = Some((image_model, picture_provider, picture_key));
+        let picture_estimate = picture_provider.estimate(&picture_req)?;
+        estimate += picture_estimate;
+        picture_maker = Some((image_model, picture_provider, picture_key, picture_estimate));
     }
     let source = if from_prompt { None } else { Some(image_source(&j.ws, image)?) };
     within_budget(ctx, &j.inbox, &mut j.ws, estimate)?;
@@ -341,13 +370,16 @@ fn assets_model_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         Some(src) => (src, format!("from {image}")),
         None => {
             let prompt = prompt_ok(&p.prompt).map_err(|_| ToolError::invalid("give a prompt (what to make) or an image to make it from"))?;
-            let (image_model, picture_provider, picture_key) = picture_maker.ok_or_else(|| ToolError::internal("no picture model was chosen"))?;
+            let (image_model, picture_provider, picture_key, picture_estimate) =
+                picture_maker.ok_or_else(|| ToolError::internal("no picture model was chosen"))?;
             ctx.report(None, "Making a picture of it first…");
             // Image-to-3D works best from one whole object on a plain background.
             let described = format!(
                 "{prompt}. One whole object, centred and fully in view, on a plain light-grey background, soft even lighting, three-quarter view, no text."
             );
-            let g = picture_provider.generate(&picture_key, &AssetRequest::Image { model: image_model, prompt: &described, shape: Shape::Square })?;
+            let g = picture_provider
+                .generate(&picture_key, &AssetRequest::Image { model: image_model, prompt: &described, shape: Shape::Square })
+                .map_err(|e| charge_if_billed(&j.ws, "image", prompt, picture_estimate, e))?;
             let (pic_path, pic_rel) = save_path(&j.ws, &format!("{}.png", rel.trim_end_matches(".glb").trim_end_matches(".GLB")), "png")?;
             keep(&j.ws, &pic_path, &pic_rel, "image", prompt, &g)?;
             cost += g.cost_usd;
@@ -356,7 +388,9 @@ fn assets_model_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         }
     };
     ctx.report(None, "Turning it into a 3D model (a minute or two)…");
-    let g = provider.generate(&key, &AssetRequest::Model3d { model, image_url: &url, textured, faces }).map_err(|e| model_failed_after_picture(e, &picture))?;
+    let g = provider
+        .generate(&key, &AssetRequest::Model3d { model, image_url: &url, textured, faces })
+        .map_err(|e| model_failed_after_picture(charge_if_billed(&j.ws, "model", &made_from, model_estimate, e), &picture))?;
     keep(&j.ws, &path, &rel, "model", &made_from, &g)?;
     cost += g.cost_usd;
     Ok(summary(&j.ws, &rel, cost, json!({"picture": picture, "textured": textured, "faces": faces})))
@@ -528,6 +562,73 @@ mod tests {
         assert!(w.app_dir().join("Assets/crate.png").exists(), "the picture is still saved");
         assert!(!w.app_dir().join("Assets/crate.glb").exists(), "the model wasn't saved");
         assert_eq!(w.assets().len(), 1, "only the picture was paid for");
+    }
+
+    /// Fails every generation as fal does after the request may have reached it (`maybe`) or after
+    /// the file was made and couldn't be fetched (`yes`).
+    struct Billed(&'static str);
+
+    impl craft_anything_engines::assets::AssetProvider for Billed {
+        fn id(&self) -> &'static str {
+            "fal"
+        }
+        fn name(&self) -> &'static str {
+            "billed"
+        }
+        fn generate(&self, _key: &str, _req: &AssetRequest) -> Result<Generated, ToolError> {
+            Err(ToolError::new(ErrorCode::TimedOut, "fal.ai didn't answer in time. The generation may already be running and billed.")
+                .with_details(json!({BILLED: self.0})))
+        }
+    }
+
+    /// A generation fal may have charged for counts against the budget though nothing was saved,
+    /// so the builder can't keep spending past it on failures; a failure before anything was sent
+    /// (a rate limit, above) still costs nothing.
+    #[test]
+    fn a_generation_that_may_have_been_billed_counts_against_the_budget() {
+        for (how, call, params) in [
+            ("maybe", "assets_image_generate", json!({"prompt": "a sky", "save_as": "Assets/sky.png"})),
+            ("yes", "assets_image_generate", json!({"prompt": "a sky", "save_as": "Assets/sky.png"})),
+            ("maybe", "assets_model_generate", json!({"prompt": "a crate", "save_as": "Assets/crate.glb"})),
+        ] {
+            let (_d, w) = ws();
+            let mut providers = AssetProviders::built_in();
+            providers.register(std::sync::Arc::new(Billed(how)));
+            let mut session = crate::testing::session();
+            session.settings.assets.image_model = Some("flux-schnell".into());
+            let e = crate::Engine::new(session);
+            e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+            e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
+            e.session().ext.insert(std::sync::Arc::new(providers));
+            let err = e.call(call, params, crate::CallOptions::new(crate::Caller::Mcp)).err().unwrap();
+            assert_eq!(err.code, ErrorCode::TimedOut, "the error is passed on as it came: {err:?}");
+            assert!(w.assets_spent() > 0.0, "{how} {call}: the estimate is counted");
+            assert!(w.assets().iter().all(|a| a.file.is_empty()), "nothing was saved, so no file is named");
+            assert!(!w.app_dir().join("Assets").exists() || std::fs::read_dir(w.app_dir().join("Assets")).unwrap().next().is_none());
+        }
+    }
+
+    /// A charge that can't be written to the asset list is still reported, with the provider's error
+    /// kept as the error, so nobody is told the budget covers it.
+    #[test]
+    fn a_charge_that_cannot_be_listed_says_so() {
+        let (_d, w) = ws();
+        // A folder where the list goes makes every write fail.
+        std::fs::create_dir_all(w.root.join("assets.json")).unwrap();
+        let mut providers = AssetProviders::built_in();
+        providers.register(std::sync::Arc::new(Billed("yes")));
+        let mut session = crate::testing::session();
+        session.settings.assets.image_model = Some("flux-schnell".into());
+        let e = crate::Engine::new(session);
+        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
+        e.session().ext.insert(std::sync::Arc::new(providers));
+        let err = e
+            .call("assets_image_generate", json!({"prompt": "a sky", "save_as": "Assets/sky.png"}), crate::CallOptions::new(crate::Caller::Mcp))
+            .err()
+            .unwrap();
+        assert_eq!(err.code, ErrorCode::TimedOut, "the provider's error is kept: {err:?}");
+        assert!(err.message.contains("couldn't be counted against the project's asset budget"), "{err:?}");
     }
 
     /// A rate limit before any picture is saved keeps the normal retry guidance.

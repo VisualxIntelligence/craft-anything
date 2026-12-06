@@ -1164,17 +1164,16 @@ impl Worker {
                     ws.manifest.last_reply = reply.trim().to_string();
                 }
                 // The stack is recorded as the one the build uses, once it shows: left to the builder,
-                // or another than the default because the request asked for it. A game engine stays
-                // (it says the project is a game, and its editor is found for it), unless a follow-up
-                // asked for a stack in another language and the build moved to it (#1837).
+                // another than the default because the request asked for it, or the Rust game
+                // default's library. A game engine stays (it says the project is a game, and its
+                // editor is found for it), unless a follow-up asked for a stack in another language
+                // and the build moved to it (#1837), or it is the Rust default and the build wrote
+                // another Rust library instead (#1398).
                 let moved = opts.message.as_deref().and_then(|m| opts.kinds.named(m, &ws.manifest.target));
                 if let Some((s, tool)) = moved.and_then(|s| stacks::moved_to(&ws.manifest.stack, s, &ws.app_dir(), &language_files)) {
                     ws.manifest.stack = s.to_string();
                     ws.manifest.toolchain = Some(tool.to_string());
-                } else if game::Builder::from_stack(&ws.manifest.stack).is_none()
-                    && !stacks::holds_its_language(&ws.manifest.stack, &ws.app_dir())
-                    && let Some(s) = stacks::used_in(&ws.app_dir())
-                {
+                } else if let Some(s) = stacks::recorded_after_build(&ws.manifest.stack, &ws.app_dir()) {
                     ws.manifest.stack = s.name.clone();
                     ws.manifest.toolchain = None;
                 }

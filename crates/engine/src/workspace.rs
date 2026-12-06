@@ -599,7 +599,8 @@ fn default_asset_budget() -> f64 {
 /// One generated asset (a picture or a 3D model) and what it cost.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssetRecord {
-    /// Where it was saved, relative to app/.
+    /// Where it was saved, relative to app/; empty for a generation that failed after it was, or
+    /// may have been, charged for (its cost still counts against the budget).
     pub file: String,
     /// "image" or "model".
     pub kind: String,
@@ -897,12 +898,23 @@ pub fn is_workspace_investigation(path: &Path) -> bool {
 pub fn slug(s: &str) -> String {
     let mut out = String::new();
     let mut count = 0usize;
+    // Where the last letter with its marks starts: the cut falls between such groups.
+    let mut group = 0usize;
     for c in s.chars() {
         let mark = joins_previous(c) && !out.is_empty() && !out.ends_with('-');
         if count >= 40 && !mark {
             break;
         }
+        if out.len() + c.to_lowercase().map(char::len_utf8).sum::<usize>() > SLUG_BYTES {
+            if mark {
+                out.truncate(group);
+            }
+            break;
+        }
         if c.is_alphanumeric() || mark {
+            if !mark {
+                group = out.len();
+            }
             out.extend(c.to_lowercase());
             count += usize::from(!mark);
         } else if !out.ends_with('-') && !out.is_empty() {
@@ -914,11 +926,18 @@ pub fn slug(s: &str) -> String {
     if out.is_empty() { "project".into() } else { out }
 }
 
+/// The most bytes a slug holds: a folder name is limited to 255 bytes on common file systems, and
+/// Thai takes three bytes a character, so 40 characters with their marks could pass it. The rest
+/// is room for a `-999` suffix.
+const SLUG_BYTES: usize = 200;
+
 /// A mark drawn on the character before it: combining diacritics, and the Thai vowels and tone
 /// marks written above and below a letter (U+0E31, U+0E34–0E3A, U+0E47–0E4E), some of which
-/// aren't alphanumeric.
+/// aren't alphanumeric, the Cyrillic, Hebrew and Arabic combining marks, and the Japanese voiced
+/// sound marks (U+3099–309A).
 fn joins_previous(c: char) -> bool {
-    matches!(u32::from(c), 0x0300..=0x036F | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
+    matches!(u32::from(c), 0x0300..=0x036F | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+            | 0x0483..=0x0487 | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7 | 0x064B..=0x065F | 0x0670 | 0x3099..=0x309A)
 }
 
 /// At most `n` characters of `s`, the marks on the last one kept with it.
@@ -2423,6 +2442,15 @@ mod tests {
         let request = "ช่วยสร้างเว็บไซต์ขายกาแฟที่มีระบบสั่งซื้อออนไลน์และชำระเงินผ่านคิวอาร์โค้ดให้หน่อย";
         let name = suggest_name(request, &TargetRef::None);
         assert!(request.starts_with(&name) && name.chars().count() < request.chars().count(), "{name}");
+        // A folder name is limited in bytes: forty Thai clusters (three bytes a letter, six with
+        // both marks) are cut between clusters, whole.
+        let long = slug(&"ที่".repeat(40));
+        assert!(long.len() <= SLUG_BYTES && !long.is_empty(), "{}", long.len());
+        assert!(long.chars().count().is_multiple_of(3) && "ที่".repeat(40).starts_with(&long), "cut inside a cluster");
+        assert_eq!(slug("น้ำ"), "น้ำ", "a short name is unchanged");
+        // A decomposed Japanese voiced mark stays with its letter at the 40-character cut.
+        let name = suggest_name(&format!("{}か\u{3099}", "a".repeat(39)), &TargetRef::None);
+        assert!(name.ends_with('\u{3099}'), "{name}");
     }
 
     #[test]

@@ -525,14 +525,13 @@ fn allows_string(schema: &Value, root: &Value, depth: usize, walk: &mut Walk) ->
     if own {
         return true;
     }
-    let alternatives = ["anyOf", "oneOf"];
-    if alternatives.iter().any(|key| {
-        schema.get(*key).and_then(Value::as_array).is_some_and(|branches| branches.iter().any(|branch| allows_string(branch, root, depth + 1, walk)))
-    }) {
+    let alternatives: Vec<&Vec<Value>> = ["anyOf", "oneOf"].iter().filter_map(|key| schema.get(*key).and_then(Value::as_array)).collect();
+    if alternatives.iter().any(|branches| branches.iter().any(|branch| allows_string(branch, root, depth + 1, walk))) {
         return true;
     }
-    // No `type`: the schema permits any JSON value, including text.
-    typed.is_none()
+    // No `type` and no alternatives: the schema permits any JSON value, including text. With
+    // alternatives, they alone say what is allowed (`anyOf: [integer, null]` takes no text).
+    typed.is_none() && alternatives.is_empty()
 }
 
 /// A JSON Pointer to the rejected value, without guessing when Serde cannot locate it.
@@ -631,6 +630,18 @@ mod parameter_tests {
         let either = json!({"type": "object", "properties": {"maybe": {"type": ["null", "integer"]}, "or_text": {"type": ["integer", "string"]}}});
         let typed = params_as_schema(&either, json!({"maybe": "200", "or_text": "200"}));
         assert_eq!(typed, json!({"maybe": 200, "or_text": "200"}));
+
+        // Alternatives with no `type` beside them say what is allowed: a nullable integer written
+        // as `anyOf` (as hand-written and plugin schemas often are) takes the number, and one that
+        // also allows text, or allows anything, keeps the text.
+        let alternatives = json!({"type": "object", "properties": {
+            "nullable": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+            "one_of": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/Count"}]},
+            "or_text": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+            "or_any": {"anyOf": [{"type": "integer"}, {}]}
+        }, "$defs": {"Count": {"type": "integer"}}});
+        let typed = params_as_schema(&alternatives, json!({"nullable": "200", "one_of": "7", "or_text": "200", "or_any": "200"}));
+        assert_eq!(typed, json!({"nullable": 200, "one_of": 7, "or_text": "200", "or_any": "200"}));
     }
 
     #[test]

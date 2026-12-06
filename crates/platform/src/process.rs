@@ -87,6 +87,7 @@ pub struct Process {
     label: Option<String>,
     remediation: Option<String>,
     hands_off: bool,
+    behind: bool,
 }
 
 impl std::fmt::Debug for Process {
@@ -159,6 +160,7 @@ impl Process {
             label: None,
             remediation: None,
             hands_off: false,
+            behind: false,
         }
     }
 
@@ -217,6 +219,17 @@ impl Process {
     /// drop or the deadline, then all of it is stopped. A failed exit still ends the run at once.
     pub fn hands_off(mut self) -> Self {
         self.hands_off = true;
+        self
+    }
+
+    /// Keep the program's windows behind every other window, without activating them, for as long
+    /// as it runs (Windows; elsewhere it opens as usual): for a run we picture while the person
+    /// works, so its window rarely lands on top of what they're doing (a program that takes focus
+    /// keeps it). Starting it waits for a helper, usually about a second and at most 15 s; the
+    /// wait counts against the run's time limit and ends at a cancel, and a helper that can't
+    /// start leaves the program to open as usual.
+    pub fn behind_other_windows(mut self) -> Self {
+        self.behind = true;
         self
     }
 
@@ -297,6 +310,22 @@ impl Process {
     /// Start the child and supervise it on a background thread.
     pub fn spawn(self) -> Result<RunningProcess, ToolError> {
         let name = self.display();
+        // Ready before the program starts, so its first window is lowered as it shows. The wait
+        // is part of the run: it ends at a cancel and comes off the wall-clock limit.
+        let warmup = Instant::now();
+        let behind: Option<Box<crate::behind::KeepBehind>> = if self.behind {
+            match crate::behind::start(self.wall, self.cancel.as_ref()) {
+                #[cfg(windows)]
+                crate::behind::Started::Ready(b) => Some(b),
+                crate::behind::Started::Unavailable => None,
+                #[cfg(windows)]
+                crate::behind::Started::Cancelled => return Err(ToolError::cancelled()),
+            }
+        } else {
+            None
+        };
+        // What's left of the limit to enforce; messages still name the limit as configured.
+        let budget = if self.behind { self.wall.saturating_sub(warmup.elapsed()) } else { self.wall };
         let (program, lead) = crate::which::launch_target(&self.program);
         let mut wrap = CommandWrap::with_new(&program, |cmd| {
             cmd.args(&lead).args(&self.args);
@@ -329,6 +358,10 @@ impl Process {
         wrap.wrap(process_wrap::std::JobObject).wrap(process_wrap::std::CreationFlags(windows::Win32::System::Threading::CREATE_NO_WINDOW));
         let mut child = spawn_retrying(|| wrap.spawn()).map_err(|e| spawn_error(&name, &self.program, self.cwd.as_deref(), e, self.remediation.as_deref()))?;
         let pid = child.id();
+        #[cfg(windows)]
+        if let Some(b) = &behind {
+            b.watch(pid);
+        }
         let start = Instant::now();
         let activity = Arc::new(AtomicU64::new(0));
 
@@ -366,6 +399,7 @@ impl Process {
             name: name.clone(),
             start,
             wall: self.wall,
+            budget,
             idle: self.idle,
             hands_off: self.hands_off,
             cancel: self.cancel.clone(),
@@ -382,7 +416,7 @@ impl Process {
         if let Err(e) = spawned {
             return Err(ToolError::new(ErrorCode::ProgramFailed, format!("Could not start a thread to watch {name}: {e}")));
         }
-        Ok(RunningProcess { pid, name, stdin: user_stdin, kill, rx, result: None, hands_off: self.hands_off })
+        Ok(RunningProcess { pid, name, stdin: user_stdin, kill, rx, result: None, hands_off: self.hands_off, _behind: behind })
     }
 }
 
@@ -622,6 +656,8 @@ pub struct RunningProcess {
     rx: Receiver<Result<Output, ToolError>>,
     result: Option<Result<Output, ToolError>>,
     hands_off: bool,
+    /// The helper keeping its windows behind ([`Process::behind_other_windows`]), stopped with it.
+    _behind: Option<Box<crate::behind::KeepBehind>>,
 }
 
 impl std::fmt::Debug for RunningProcess {
@@ -856,7 +892,10 @@ struct Supervisor {
     child: Box<dyn ChildWrapper>,
     name: String,
     start: Instant,
+    /// The wall-clock limit as configured, for messages.
     wall: Duration,
+    /// What's left of it once the program starts (less a keep-behind helper's start), enforced.
+    budget: Duration,
     idle: Option<Duration>,
     hands_off: bool,
     cancel: Option<Cancel>,
@@ -939,7 +978,7 @@ impl Supervisor {
                 return handed_off.map_or(Stop::Cancelled, Stop::Exited);
             }
             let elapsed = self.start.elapsed();
-            if elapsed >= self.wall {
+            if elapsed >= self.budget {
                 return Stop::Wall;
             }
             if let Some(idle) = self.idle {
@@ -1931,6 +1970,17 @@ mod error_tests {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// A run kept behind other windows still runs where there's no helper, and its time limit is
+    /// still reported as the one set, not what was left of it once the helper had its turn.
+    #[test]
+    fn a_run_kept_behind_reports_its_limit_as_set() {
+        let out = Process::new("sh").args(["-c", "echo hi"]).behind_other_windows().run().unwrap();
+        assert!(out.success && out.stdout_text().contains("hi"));
+        let err = Process::new("sleep").arg("30").timeout(Duration::from_secs(1)).behind_other_windows().run().unwrap_err();
+        assert_eq!(err.code, ErrorCode::TimedOut);
+        assert_eq!(err.details.unwrap()["timeout_ms"], 1000);
+    }
 
     /// #152, #95: a program that is there but can't start (an npm script whose `node` is missing)
     /// said "isn't installed or isn't on your PATH". It names the file and what to look at; a
