@@ -11,8 +11,6 @@ use std::sync::Arc;
 #[cfg(test)]
 mod build_channel;
 mod build_flavor;
-mod launch_profile;
-mod profile_root;
 #[cfg(any(windows, test))]
 mod renderer;
 mod start_guard;
@@ -48,38 +46,38 @@ fn report_launch_profile_error(error: &str) {
     }
 }
 
-/// Select the immutable launch profile before logging, updates, or saved state, and answer the
-/// Nightly version query before any of that: `None` means the query has been answered.
+/// Select the immutable launch profile before logging, updates, or saved state, and answer
+/// version queries before any of that: `None` means the query has been answered.
 fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
-    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && (build_flavor::version_query(&argv) || launch_profile::version_query(&argv)) {
+    // Standalone version probes also run in environments without a profile directory.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && argv.len() == 1 && argv.first().is_some_and(|arg| arg == "--version" || arg == "-V") {
         use std::io::Write as _;
         let _ = writeln!(std::io::stdout(), "{}", nightly_version_line());
         return None;
     }
-    let early = launch_profile::parse(argv)
-        .and_then(|launch| {
-            build_flavor::require_profile(build_flavor::COMPILED, &launch.profile)?;
-            Ok(launch)
-        })
-        .and_then(|launch| {
-            launch_profile::prepare(launch, |root| launch_profile::validate_root(root, |key| std::env::var_os(key), std::env::current_exe().ok().as_deref()))
-        })
-        .unwrap_or_else(|error| {
-            report_launch_profile_error(&error);
-            std::process::exit(2)
-        });
-    if let Some(root) = early.profile.root()
+    let spec = build_flavor::profile_spec();
+    let launch = craft_nightly::prepare_launch(build_flavor::COMPILED, &spec, argv, &craft_nightly::StartupOptions::new()).unwrap_or_else(|error| {
+        report_launch_profile_error(&error.to_string());
+        std::process::exit(2)
+    });
+    if launch.is_version_query() {
+        use std::io::Write as _;
+        let line = if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 {
+            nightly_version_line()
+        } else {
+            format!("craft-anything {}", env!("CARGO_PKG_VERSION"))
+        };
+        let _ = writeln!(std::io::stdout(), "{line}");
+        return None;
+    }
+    if let Some(root) = launch.profile.root()
         && craft_anything_engine::settings::set_config_dir_override(root.to_path_buf()).is_err()
     {
         report_launch_profile_error("config directory override was already selected");
         std::process::exit(2);
     }
-    if let Err(error) = launch_profile::install(early.profile) {
-        report_launch_profile_error(&error);
-        std::process::exit(2);
-    }
-    Some(early.args)
+    Some(launch.passthrough_args)
 }
 
 /// Set when this start draws with the software renderer (WARP), as with
@@ -91,13 +89,28 @@ static RETRY_IN_SOFTWARE: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 #[cfg(any(target_os = "linux", test))]
 mod linux_gpu;
 
+/// Find the first positional target, respecting the end-of-options boundary. The Launcher
+/// can supply filenames that look like options after its delimiter.
+fn startup_target(args: &[String]) -> Option<PathBuf> {
+    let mut literal = false;
+    for arg in args {
+        if literal || !arg.starts_with('-') {
+            return Some(PathBuf::from(arg));
+        }
+        if arg == "--" {
+            literal = true;
+        }
+    }
+    None
+}
+
 /// Opens the window on the engine and AI hub (a path on the command line opens as the first
 /// target); if the window can't start, says why and where its log is.
 fn main() -> eframe::Result {
     let Some(launch_args) = prepare_launch() else {
         return Ok(());
     };
-    let is_nightly = launch_profile::current().is_nightly();
+    let is_nightly = craft_nightly::current().is_some_and(craft_nightly::Profile::is_nightly);
     // A nightly build is updated by the Launcher only, so it never finishes a stable update helper.
     if !is_nightly && let Some(result) = craft_anything_ui_egui::updates::finish_helper() {
         let failed = result.is_err();
@@ -108,14 +121,13 @@ fn main() -> eframe::Result {
     }
     #[cfg(windows)]
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<String> =
-        launch_args.iter().skip(usize::from(is_nightly && launch_args.first().is_some_and(|a| a == "--"))).map(|a| a.to_string_lossy().into_owned()).collect();
-    if !is_nightly && args.iter().any(|a| a == "--version" || a == "-V") {
+    let args: Vec<String> = launch_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    if !is_nightly && args.iter().take_while(|a| *a != "--").any(|a| a == "--version" || a == "-V") {
         println!("craft-anything {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     // A path on the command line (or from "Open with…") opens as the first target.
-    let open: Option<PathBuf> = args.iter().find(|a| !a.starts_with('-')).map(PathBuf::from);
+    let open: Option<PathBuf> = startup_target(&args);
     // The window app has no console: what goes wrong before (or instead of) a window is kept in
     // desktop.log beside the settings, so a start that shows nothing leaves a trace.
     log_to_file();
@@ -189,7 +201,7 @@ fn main() -> eframe::Result {
     };
     let icon = if cfg!(target_os = "macos") { None } else { eframe::icon_data::from_png_bytes(icon_bytes).ok() };
     let viewport = viewport.with_icon(Arc::new(icon.unwrap_or_default()));
-    let persistence_path = launch_profile::current().root().map(|root| root.join("app.ron"));
+    let persistence_path = craft_nightly::current_root().map(|root| root.join("app.ron"));
     let mut options = eframe::NativeOptions { viewport, persistence_path, ..Default::default() };
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         // egui-wgpu asks every GPU for textures of 8192 px at most, and the window's surface can't
@@ -533,6 +545,16 @@ fn log_to_file() {
 mod graphics_tests {
     use super::*;
     use eframe::wgpu::Dx12Compiler;
+
+    #[test]
+    fn startup_target_preserves_option_looking_filenames_after_a_delimiter() {
+        let target = |words: &[&str]| startup_target(&words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>());
+        assert_eq!(target(&["--", "--report.txt"]), Some(PathBuf::from("--report.txt")));
+        assert_eq!(target(&["report.txt", "--", "-V"]), Some(PathBuf::from("report.txt")));
+        assert_eq!(target(&["--", "--"]), Some(PathBuf::from("--")));
+        assert_eq!(target(&["--"]), None);
+        assert_eq!(target(&["--other", "report.txt"]), Some(PathBuf::from("report.txt")));
+    }
 
     /// A panic before the window showed becomes the error the start-failure dialog shows: wgpu's
     /// own message when there is one (`panic!` with a literal or a formatted string).

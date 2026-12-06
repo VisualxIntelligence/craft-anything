@@ -628,8 +628,12 @@ fn a_failed_setup_drops_the_upgrade_intent_of_a_closed_dialog() {
         drop(tx);
         assert!(wait(&mut h, |a| a.ghidra.job.is_none()), "the failed setup is handled (dialog closed: {closed})");
         if !closed {
-            // Still open: the dialog keeps saying what it would bring, so a retry reads right.
-            h.get_by_label_contains("An older Ghidra is installed");
+            assert!(h.state().ghidra.upgrade, "the open dialog keeps its upgrade intent after a failed setup");
+            if craft_anything_engines::ghidra::get::can_install() {
+                h.get_by_label_contains("An older Ghidra is installed");
+            } else {
+                h.get_by_label_contains("from its release page, then choose its folder");
+            }
             continue;
         }
         assert!(!h.state().ghidra.upgrade, "the failed setup leaves no intent behind");
@@ -3304,6 +3308,9 @@ fn stand_in_app(projects: std::path::PathBuf, runs: &craft_anything_ai::rebuild:
     cfg.upsert(BackendEntry { config: agent, options: BackendOptions::default() });
     engine.session().settings.ai = cfg.to_table().unwrap();
     let mut app = demo::app(engine);
+    // The hub keeps its own settings file: a role save that runs while the session is busy reads
+    // it, so the AIs the session has must be there too (#2556).
+    app.hub.save_config(&cfg).unwrap();
     demo::fill_projects(&mut app);
     app.settings.projects_dir = Some(projects);
     app.settings.build.parallel = 1;
@@ -3608,6 +3615,54 @@ fn a_long_draft_leaves_send_visible_below_the_plan_in_a_short_window() {
     h.run_steps(6);
     let after = h.get_by_label("Send (Enter)").rect();
     assert!(after.bottom() <= 650.0, "Send stays in the window: {after:?}");
+}
+
+/// The smallest window: a tall pinned plan gives up its room before the
+/// prompt box's controls are scrolled out of sight, even with a short draft.
+#[test]
+fn a_tall_plan_leaves_the_project_controls_in_sight_in_the_smallest_window() {
+    use craft_anything_ui_egui::state::{FeedItem, PlanStatus, PlanStep};
+    let mut h = harness_sized(egui::vec2(760.0, 520.0), || {
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        demo::fill_project(&mut app);
+        let steps = (1..=40).map(|n| PlanStep { text: format!("Step {n}"), doing: String::new(), status: PlanStatus::Todo }).collect();
+        app.state.feed.push(FeedItem::Plan(steps));
+        app
+    });
+    h.run_steps(8);
+    let clip = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("project-composer-clip"))).expect("the composer viewport was recorded");
+    for label in ["Send (Enter)", "Approvals", "Change it", "Just ask"] {
+        let rect = h.get_by_label(label).rect();
+        assert!(clip.contains_rect(rect), "{label} at {rect:?} is scrolled out of the composer {clip:?}");
+    }
+}
+
+/// A plan dragged tall, then capped by a small window, shrinks with the first Down on its divider.
+#[test]
+fn a_capped_plan_shrinks_with_the_first_step_of_its_divider() {
+    use craft_anything_ui_egui::state::{FeedItem, PlanStatus, PlanStep};
+    const DIVIDER: &str = "Drag to give the plan more or less room; double-click to reset";
+    let mut h = harness_sized(egui::vec2(760.0, 520.0), || {
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        demo::fill_project(&mut app);
+        let steps = (1..=40).map(|n| PlanStep { text: format!("Step {n}"), doing: String::new(), status: PlanStatus::Todo }).collect();
+        app.state.feed.push(FeedItem::Plan(steps));
+        app.state.plan_height = Some(300.0);
+        app
+    });
+    h.run_steps(8);
+    let before = h.get_by_label(DIVIDER).rect().top();
+    h.get_by_label(DIVIDER).focus();
+    h.run_steps(2);
+    // Up can't grow it here, and keeps the taller height for a bigger window.
+    h.key_press(egui::Key::ArrowUp);
+    h.run_steps(4);
+    let kept = h.state().state.plan_height.unwrap_or_default();
+    assert!(kept >= 300.0, "Up lowered the saved height to {kept}");
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(4);
+    let after = h.get_by_label(DIVIDER).rect().top();
+    assert!(after > before + 10.0, "the plan didn't shrink: its divider stayed at {after} from {before}");
 }
 
 #[test]
@@ -4678,6 +4733,83 @@ fn only_the_claude_desktop_app_is_named_when_nothing_can_build() {
     assert!(h.query_by_label("The Claude desktop app is installed, but building needs Claude Code, its separate command-line tool. Install Claude Code, sign in to it once in a terminal, then look again.").is_none());
 }
 
+/// What the left-out line says, if it is on screen. It must be a polite live region wherever it is.
+fn left_out_text(h: &Harness<'_, CraftApp>) -> Option<String> {
+    use egui_kittest::kittest::NodeT;
+    h.query_by_label_contains("Some searches didn't finish, so something may be missing:").map(|line| {
+        let node = line.accesskit_node();
+        assert_eq!(node.live(), egui::accesskit::Live::Polite);
+        node.label().or_else(|| node.value()).unwrap_or_default()
+    })
+}
+
+/// A scan that left a part out says so where that part's results would be listed, so the list isn't
+/// taken for all there is. The builder dialog and the coding agents' tab name agent searches, the
+/// providers' tab names servers, and a missed agent search keeps the coding agents' tab in front.
+#[test]
+fn a_search_that_was_left_out_is_named_beside_the_list() {
+    use craft_anything_ai::Detected;
+    use craft_anything_ai::detect::{LeftOut, Part, Why};
+    use craft_anything_ui_egui::detect_tabs::DetectTab;
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.backends.clear();
+        a.detected = Some(Vec::new());
+        a
+    });
+    h.run_steps(3);
+    h.state_mut().state.make.request = "A notes app".into();
+    h.state_mut().start_make();
+    // The dialog looks on this computer when it opens; let that finish before standing in for it.
+    assert!(wait(&mut h, |a| !a.detecting));
+    let server = LeftOut { part: Part::LocalServer { label: "A".into(), base: "http://127.0.0.1:1/v1".into() }, why: Why::TimedOut };
+    let agent = LeftOut { part: Part::OpenCodeSearch, why: Why::TimedOut };
+    let names_the_agent_only = |text: Option<String>| text.is_some_and(|t| t.contains("OpenCode") && !t.contains("127.0.0.1"));
+    let names_the_server_only = |text: Option<String>| text.is_some_and(|t| t.contains("http://127.0.0.1:1/v1") && !t.contains("OpenCode"));
+    let show = |h: &mut Harness<'_, CraftApp>, tab: Option<DetectTab>, left_out: &[&LeftOut]| {
+        h.state_mut().state.detect_tab = tab;
+        h.state_mut().detect_left_out = left_out.iter().map(|l| (*l).clone()).collect();
+        h.run_steps(3);
+        left_out_text(h)
+    };
+
+    h.state_mut().detected = Some(Vec::new());
+    assert_eq!(show(&mut h, None, &[&server]), None, "a local server isn't a coding agent");
+    assert!(names_the_agent_only(show(&mut h, None, &[&server, &agent])));
+
+    // Settings → AI: each tab names its own searches.
+    h.state_mut().state.modal = None;
+    h.state_mut().state.settings_open = true;
+    h.state_mut().state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
+    assert!(names_the_agent_only(show(&mut h, None, &[&server, &agent])));
+    assert!(names_the_server_only(show(&mut h, Some(DetectTab::Providers), &[&server, &agent])));
+    assert_eq!(show(&mut h, Some(DetectTab::Harnesses), &[&server]), None, "the coding agents' list is complete");
+
+    // With only a provider found, the providers' tab opens first, unless an agent may be missing.
+    let provider = Detected {
+        suggestion: BackendConfig {
+            name: "Fixture provider".into(),
+            kind: BackendKind::Openai,
+            model: "m".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        },
+        reason: "Fixture".into(),
+        needs_key: false,
+    };
+    h.state_mut().detected = Some(vec![provider]);
+    assert!(names_the_agent_only(show(&mut h, None, &[&agent])));
+    assert!(names_the_server_only(show(&mut h, None, &[&server])));
+
+    // The first-run screen follows the same rules.
+    h.state_mut().state.settings_open = false;
+    h.state_mut().settings.first_run_done = false;
+    h.state_mut().state.first_run = FirstRunStep::Brain;
+    assert!(names_the_agent_only(show(&mut h, None, &[&server, &agent])));
+    assert!(names_the_server_only(show(&mut h, Some(DetectTab::Providers), &[&server, &agent])));
+}
+
 /// The discovery tabs and Detect action stay separate and evenly spaced in Settings → AI.
 #[test]
 fn ai_discovery_controls_have_even_spacing() {
@@ -5339,6 +5471,7 @@ fn a_role_save_that_fails_part_way_shows_what_was_saved() {
     h.state_mut().refresh_backends();
     assert!(wait(&mut h, |a| a.backends.iter().any(|b| b.name == "Claude Code")));
     assert_eq!(h.state().builder, None);
+    assert!(wait(&mut h, |a| !a.roles_saving()), "no earlier role save is still running");
     {
         let a = h.state_mut();
         // The first choice is being saved; the next two wait for it and go out together.
@@ -5349,6 +5482,34 @@ fn a_role_save_that_fails_part_way_shows_what_was_saved() {
     assert!(wait(&mut h, |a| !a.roles_saving()), "the saves ended");
     assert_eq!(h.state().hub.chosen(Role::Builder).as_deref(), Some("Claude Code"), "saved before the failure");
     assert!(wait(&mut h, |a| a.builder.as_deref() == Some("Claude Code")), "and shown");
+}
+
+/// #2556: a role save that starts while the engine session is busy reads the hub's settings
+/// file. The file must hold the same AIs as the session, or the save drops the builder.
+#[test]
+fn a_role_save_while_the_session_is_busy_keeps_the_builder() {
+    use craft_anything_ai::Role;
+    use craft_anything_ai::rebuild::StandIns;
+    let d = tempfile::tempdir().unwrap();
+    let runs = StandIns::new();
+    let (dir, r) = (d.path().to_path_buf(), runs.clone());
+    let mut h = harness(move || stand_in_app(dir, &r));
+    h.state_mut().refresh_backends();
+    assert!(wait(&mut h, |a| a.backends.iter().any(|b| b.name == "Claude Code")));
+    // Hold the session while the role saves start: their config read falls back to the hub's
+    // settings file, as it does when a frame holds the session.
+    let engine = h.state().engine.clone();
+    let held = engine.session();
+    assert!(h.state().hub.config().get("Claude Code").is_some(), "the hub's file has the AIs the session has");
+    {
+        let a = h.state_mut();
+        a.set_role(Role::Extractor, None);
+        a.set_role(Role::Builder, Some("Claude Code".into()));
+        a.set_role(Role::Extractor, Some("No such AI".into()));
+    }
+    drop(held);
+    assert!(wait(&mut h, |a| !a.roles_saving()), "the saves ended");
+    assert_eq!(h.state().hub.chosen(Role::Builder).as_deref(), Some("Claude Code"), "the builder survives the busy fallback");
 }
 
 fn ai_settings() -> egui_kittest::Harness<'static, CraftApp> {

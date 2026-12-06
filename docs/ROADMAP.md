@@ -83,7 +83,9 @@ Issues are ranked by people affected and how badly, after leaving out what's alr
 | 3 Depth | The rest of R2.2 | — | Detection waits for reports from 0.3.0 or later; ACP after the adapters work |
 | 3 | R2.4 Runtime study, R2.5 Behaviour checks | scripted input (R2.4) before R2.5's sheet check | Makes "ready" mean more for apps and games |
 | 3 | R2.7, R2.8 | — | Small gaps left in finished work |
-| 3 | R2.9 Everyday use, R2.10 Pinned builds, R2.11 Right-to-left languages | — | Open to anyone at any time; most lines stand alone |
+| 3 | R2.9 Everyday use, R2.10 Pinned builds | — | Open to anyone at any time; most lines stand alone |
+| 3 | R2.11 Project goals, R2.12 More asset providers | R2.9's build lock (R2.11); R5.3's spending decision (R2.12's limits) | Goals from two wide PRs (#416, #503), taken on a line at a time |
+| 3 | R2.13 Right-to-left languages | — | Open to anyone at any time; most lines stand alone |
 | 3 | R1.5 | — | Small leftovers |
 | Any | M3: R3.3, R3.9, R3.11 | — | Open lane |
 | Later | R4.1 macOS CLI, R4.2 Managed tier | **decision** | Not before M5 |
@@ -221,14 +223,41 @@ only when it's green and a maintainer has fully reviewed it, code as well as wor
       capitals in its path is refused; `auto_mode_keeps_going_but_never_does_the_dangerous_things`
       fails on a Mac for that. `real_binary_end_to_end_if_present` fails there too, expecting
       `/bin/ls` to be Linux: both fixed (#357)
+- [x] Auto mode's delete check ignored a leading `cd`, so `cd app && rm -r ../reports/<run>`
+      (inside the project) was refused as deleting outside (#2485). A `&&`-joined `cd` now moves
+      where relative deletes are resolved, still refusing paths outside the project and its temp
+      folder, the project folder itself when a full or climbing path reaches it, and links that
+      lead out. Only a `cd` the guard can follow is followed: the first command, or after other
+      plain `cd`s, exactly the word `cd` with a separate target and no `,` `;` `=` after it.
+      `\cd`, `builtin cd`, `command cd`, `eval`, `source`/`.`, `env`, `trap`, aliases, quoted and
+      assignment-prefixed forms, cmd's caret and glued `cd..`/`cd\`/`cd,\Windows`/`cd"\Windows"`,
+      a `cd` after another command, `shopt`/`autocd`/`cdable_vars`, shell and PowerShell
+      function/alias definitions, `time`/`!` prefixes, and a cross-drive cmd `cd` leave the folder
+      unknown, so every relative delete is refused. Without a move, main's behaviour stays for a
+      relative delete without `..`, even with `;`, `|`, `(`, `^`, a lone `&` or no workspace. A
+      `..` is only resolved when a bare delete command starts its `&&` segment and every command
+      before it is a plain `cd`. `cd` targets, path
+      operands and the project root (including `.` and `./`)
+      are followed through links before comparison; a quoted or escaped delete name (`r\m`,
+      `"rm"`) is still seen as a delete. A nested shell that also contains a delete (`sh -c`,
+      `cmd /c`, `powershell -Command`) is refused rather than parsed. `build_command_run` asks
+      under the shell that runs it (`CommandShell`) and still resolves from app/. Engine regressions
+      cover those cases; the `../reports` regression fails on the old check
+      — claimed: AlexJoaquimPereira, branch bugfix/2485-relative-delete-after-cd
+- [ ] Auto mode's delete check has not been run on Windows. A Windows UNC path was reported as
+      read as relative; drive-relative `D:foo` and root-relative `\foo` paths, and junctions, are
+      also uncovered by the Linux tests. Treat them as outside and test them with a live `cmd /C`
+      and PowerShell
 - [ ] **decision** First-time contributors' CI: GitHub holds their runs for approval, so their PRs
       show no `gate` run (#490 and #413 were among them). Approve each push, or
       change the repository's approval setting
 - [ ] #193 changes the language list that #486 (merged) changed too: it needs a rebase. #468 looks
       redundant with #500: ask its author
-- [ ] **decision** Wide PRs with no roadmap line: #416 (project goals, 34 files, cites an R2.11 that
-      doesn't exist; that id stays free for it) and #503 (two asset providers and spending controls,
-      37 files, cites the finished R1.4). Decide whether we want them before more is built on them
+- [x] **decision** Wide PRs with no roadmap line: #416 (project goals) and #503 (asset providers).
+      Neither is merged as it is; their goals are now R2.11 and R2.12, a line per PR, and each PR
+      got a review saying what would make it mergeable. When a line is picked up, a commit from
+      them that reviews clean may be cherry-picked, its author credited (`Co-authored-by`). Later
+      wide PRs: CONTRIBUTING.md, "Wide pull requests"
 - [ ] **decision** Replies don't reach people who file through the ticket relay (each such ticket
       says so), yet the bot asks them for details. About half the open issues came that way. Get
       replies back to them, or stop asking
@@ -251,6 +280,12 @@ only when it's green and a maintainer has fully reviewed it, code as well as wor
       with the fixture's canonical path, so macOS's `/var` → `/private/var` alias does not fail
       the test. Remote expansion and special-character quoting checks are retained — PR #949
       — claimed: Codex, branch test/r5.2-macos-remote-query-path
+- [x] The UI smoke test `a_role_save_that_fails_part_way_shows_what_was_saved` failed once in the
+      Linux gate with the builder still `None`: its app put the AIs in the engine session but not
+      in the hub's own settings file, so a save running while a frame held the session read the
+      empty file and dropped the builder. `stand_in_app` saves the same AIs to the hub, the test
+      waits for any earlier save, and a regression covers the busy fallback; commit `f4205916`
+      — claimed: AlexJoaquimPereira, branch test/r5.2-role-save-flake-2556
 - [x] `claude_codes_account_folder_is_set_in_settings` (ui-egui smoke) failed about one CI run in
       ten: every job that changes an AI hands back a snapshot of the backends, and one read before
       a save could be shown after it, putting the old folder back (in the app too, until the next
@@ -483,7 +518,7 @@ Every round spends the person's money or quota. One that can't do anything shoul
       a limit the person sets. That price is an estimate, so a limit that holds reserves each
       turn's input and output allowance, counts calls in flight, in parallel and retried, and
       settles against what the turn used; a turn whose use isn't known doesn't count as money
-      left. #503's spending controls wait on R5.2's wide-PR decision too
+      left. R2.12's limits per asset type (from #503) wait on this
 - [ ] Check live that the stop fires on a real API-backend build and the message reads well. It
       fired on a local Ollama build (the same built-in loop) after two turns that changed nothing
       in `app/` ("The build stopped after two builder turns changed no files in app/…"); an
@@ -539,9 +574,13 @@ Every round spends the person's money or quota. One that can't do anything shoul
       count, a stop and a failed turn are never taken for one. Why Claude Code returned the empty
       turn was not found: no stale stop, result or consumed note in our code explains it
       - claimed: ilijachrchev, branch bugfix/2431-empty-builder-turn
+- [x] An empty builder turn (#2431) writes a failure log with the stream line that ended it, so
+      the next report carries Claude Code's `result` line (`subtype`, `num_turns`, `result`), and
+      the feed names the log. Only that line of stdout is kept: an agent may echo the person's
+      message earlier in its stream. Not when the process lingers past its result and is
+      stopped: the run has no output then
 - [ ] Find why Claude Code 2.1.322 (`-p --resume`, Windows) answered #2431's turns with zero
-      usage: keep the stream's `result` line of an empty turn in the failure log so the next
-      report shows its `subtype`, `num_turns` and `result`
+      usage, from a failure log of an empty turn (ask the reporter for one)
 - [x] #2429: a builder step that runs unusually long (`find /`, an endless ffmpeg, 30-90 minutes
       with nothing new in the feed) is named in the feed after 10 minutes, with how long it has run
       and that Pause or Stop ends it, then every 30 minutes while it runs (`rebuild/long_step.rs`).
@@ -651,6 +690,10 @@ been run live.
       text reads as exactly that type (an integer for an integer field, a float for a number
       field). Optional fields in `anyOf`/`oneOf` alternatives follow their referenced object.
       Everything else stays as sent and gets the existing refusal with its pointer. — PR #1842
+- [x] A number field whose schema is only `anyOf`/`oneOf` alternatives with no `type` beside them
+      (`anyOf: [integer, null]`, common in plugin schemas) takes a number written as text too: such
+      a schema allowed text only when no alternative listed a type, not whenever it had no `type`
+      — claimed: Agapenordev, branch bugfix/r5.4-params-anyof-numbers
 - [ ] Find how each local server is told its context size and set it, or stop with a plain message
       when the prompt won't fit. We assume 24k and send no `num_ctx`, which an OpenAI-style endpoint
       may ignore anyway; LM Studio refused a 12.6k prompt on its 8k default (#73). Ollama 0.40.15
@@ -713,6 +756,9 @@ been run live.
 - [x] Find LM Studio on another port (#73): the port in its settings file (when it is there) and
       the ports 1235-1239 are probed like the usual servers; OpenCode's own `baseURL`s were already
       read (#83)
+- [x] Find Lemonade on its usual port (#2462): `http://127.0.0.1:13305/api/v1` is probed with the
+      other usual servers
+      — claimed: bflatastic, branch bugfix/r5.4-lemonade-port
 - [ ] Check live that LM Studio on `--port 1235` is offered, and where its settings file is on
       Windows, macOS and Linux (`LM_STUDIO_SETTINGS` is from memory of its folders, not verified)
 - [x] "Look for AI" (`detect::probe_local`) saved the first chat model a local server lists; LM
@@ -823,8 +869,10 @@ Owner: open · Status: todo
       is not retried, since a sent request may already be billed. A GET cut short the same way is
       simply asked again, since repeating it is safe
       — claimed: AlexJoaquimPereira, branch bugfix/r5.5-interrupted-ai-call
-- [ ] The same interrupted-call reading remains in `install.rs`'s download: say interrupted there
+- [x] The same interrupted-call reading remains in `install.rs`'s download: say interrupted there
       too (the MCP client is covered by #2354 and #2206; fal's paid POST and download by #2426)
+      — an interrupted engine download now says so and asks to try again, and a read cut short
+      mid-download is read again
 - [x] Show the provider's own reason: #369 bought $10 of credit and got only "OpenRouter answered
       400: Provider returned error". Find the reason in the response body and show it — PR #542
 - [x] A Claude build failed with 400 "Invalid `signature` in `thinking` block" once the conversation
@@ -867,9 +915,10 @@ Owner: open · Status: todo
       after its picture was made says the picture is saved and paid for, and gives its `app/` path
       as `image` so a retry doesn't pay for another picture
       — claimed: AlexJoaquimPereira, branch bugfix/r5.5-fal-generation-timeout
-- [ ] A paid generation that may have been billed isn't counted against the project's asset budget,
+- [x] A paid generation that may have been billed isn't counted against the project's asset budget,
       because cost is recorded only when the file is saved: charge the estimate when the POST may
       have been billed, so the budget matches what fal charged
+      — claimed: Agapenordev, branch bugfix/r5.5-charge-possibly-billed-assets
 - [x] Each build has an engine of its own: sharing the app's session, whose `attach` points
       at whichever project started last, sent a build's files and asset spending to the wrong project
       (`build.parallel` is 2 by default). It takes on settings and project permissions from the
@@ -1919,6 +1968,31 @@ Owner: open · Status: in progress
       from broken records, bound the reads, and preserve the recorded files on failure.
       An interrupted state study without its final inventory does not block later checks
       — claimed: Afloat16, branch bugfix/r2.7-website-capture-inventories
+- [x] A build started with the Rust game default (`--build-with rust`, recorded as "Rust + macroquad")
+      that writes eframe records "Rust + egui (eframe)" instead, following what was built: the
+      post-turn update keeps a game engine's stack, and `used_in` reads only package.json, so a
+      Rust game default is never re-read from Cargo.toml. Unity, Unreal Engine, Godot and named
+      stacks stay. `recorded_after_build` reads Cargo.toml for the Rust game default only, so a
+      macroquad game with an egui overlay stays macroquad and a leftover Cargo.toml can't replace
+      a named stack; commit `5c90ce18`
+      — claimed: AlexJoaquimPereira, branch bugfix/r2.7-rust-stack-after-build
+- [x] A Rust build whose eframe (or egui) is declared only for the active build target
+      (`[target.'cfg(windows)'.dependencies]`, or a target triple) still records the Rust game
+      default: `cargo_dependencies` reads only `[dependencies]`. Read the target tables the host
+      selects, leave another target's out, and cover the active and inactive cases (review of
+      #2602); commit `c92da2c4`
+      — claimed: AlexJoaquimPereira, branch bugfix/r2.7-rust-target-deps
+- [x] A Cargo library declared only for the build's target ABI (`[target.'cfg(target_abi = "")'.dependencies]`,
+      or `eabihf`/`macabi`) is dropped from the Rust stack: `cfg_value` reads the other target keys but
+      not `target_abi`. Read Cargo's ABI values, including the empty one, and cover the active and
+      inactive cases; commit `8a797cd3`
+      — claimed: AlexJoaquimPereira, branch bugfix/r2.7-rust-target-abi
+- [x] `cfg_value` still treats current Cargo target values it doesn't list as unreadable:
+      `target_env` has `sim`, `macabi`, `relibc`, `ohos`, `mlibc`, `p1`–`p3`, `nto*` and `v5`;
+      `target_vendor` has `espressif`, `uwp`, `win7`, `kmc`, `nintendo`, `mti`, `vex`, `unikraft`,
+      `risc0`, `openwrt`, `ibm` and `amd`. Read every value rustc reports for those keys, as
+      `target_abi` now does, and cover the active and inactive cases.
+      — claimed: Agapenordev, branch bugfix/r2.7-cargo-target-values
 
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress
@@ -2002,7 +2076,9 @@ Gaps found while using the app for real projects.
       and failed on use. Offer an optional call of one tool the person picks, saying it runs it
 - [x] Let the prompt box grow with the draft and scroll internally only after it reaches its height limit
       — claimed: bimgeek, branch bugfix/r2.9-prompt-box-sizing
-- [ ] Keep the Project controls visible when a tall pinned plan fills the smallest window, even with a short draft
+- [x] Keep the Project controls visible when a tall pinned plan fills the smallest window, even with a short draft:
+      the plan's steps get only the height the feed's minimum and the rest of the composer leave, and
+      scroll inside it. At 200% zoom the composer still scrolls without a plan, as before
 - [x] Each project chooses, per kind of action, what the builder's approvals get (allow, ask or
       refuse): reading the web, commands, files outside the project, pushing and publishing,
       deleting outside the project, system changes, other tools. Unset kinds follow Auto mode as
@@ -2046,10 +2122,14 @@ Gaps found while using the app for real projects.
       drawing unfocused (Unity's `runInBackground`). Play still opens it in front. It's the builder's
       to do, so a build made before reads it only in a new brief, and nothing checks it was done.
       Not run live — claimed: tanish2k09, branch feature/r2.9-check-window-behind
-- [ ] A runtime study's check also starts the build normally (`native_window_capture`) to picture
+- [x] A runtime study's check also starts the build normally (`native_window_capture`) to picture
       it beside the original, and that start still comes up in front with focus. Starting a program
       without focus needs `STARTUPINFO`'s show mode, which std has only unstable
-      (`CommandExt::show_window`, rust-lang/rust#127544), or a safe window crate to send it back
+      (`CommandExt::show_window`, rust-lang/rust#127544), or a safe window crate to send it back.
+      Builds made before the contract (in-progress and old projects) also still open their check
+      window on top, unfocused, where it catches a stray click: on Windows, send every check's
+      windows behind from our side, whatever the build does
+      — claimed: tanish2k09, branch feature/r2.9-keep-check-windows-behind
 - [x] Keep New project's content column fixed while the vertical scrollbar animates in or out,
       hiding it when there is nothing to scroll, so switching tabs never shifts the page horizontally
       — claimed: Codex, branch bugfix/r2.9-home-scrollbar-gutter
@@ -2666,6 +2746,9 @@ Gaps found while using the app for real projects.
       - claimed: ilijachrchev, branch feature/57-browse-deep-findings
 - [ ] Ask about one row inside a saved record (one function of a saved functions list, one
       string), not only the whole record (#57)
+- [ ] The local builder's core tool list (`LOCAL_BUILDER_CORE`, `crates/ai/src/agent.rs`) names
+      `rebuild_words`, `assets_spent` and `assets_note`, which are functions, not tools. Drop them,
+      and test that every name in the list is a registered tool (found reviewing #503)
 
 ### R2.10 Pinned builds
 Owner: maintainers · Status: in progress
@@ -2720,7 +2803,51 @@ to the project next.
 - [x] How much space pins take in Settings
       — claimed: Afloat16, branch feature/r2.10-pinned-copy-storage
 
-### R2.11 Right-to-left interface languages
+### R2.11 Project goals
+Owner: open · Status: todo
+Give a project a goal that outlasts one build: an objective, constraints and ordered milestones,
+each with the checks that accept it, kept across rebuilds and restarts and checked again when
+work resumes. The goals come from #416, which isn't merged as it is; its review says what in it
+can be reused. A line per PR.
+- [ ] The goal file (`goal.json`, with its own version and schema, in docs/file-formats.md) and
+      the `project_goal_set`, `project_goal_show` and `project_goal_pause` tools, with their
+      headless parity rows. Engine only, no worker. A milestone is accepted by a named check
+      (optionally with a similarity bar) or by an unknown resolved with evidence
+- [ ] Resume: the rebuild worker drives the goal's turns, each check round checks the earlier
+      milestones again, and a fresh baseline can't skip a milestone not yet tried. It holds the
+      project's one build lock (R2.9) for the whole run and lets go only after the builder's last
+      transcript write (the P1 in #416's review)
+- [ ] A request after a goal is complete marks it paused, so it's checked again before it counts
+      as done
+- [ ] Goal stops: a number of cycles, and cycles that make no progress (R5.3's stops). A time
+      limit counts active time, not time waiting for the person's answer; a spending limit
+      follows R5.3's decision
+- [ ] A goal a crash left active doesn't refuse ordinary builds: it shows as interrupted and can
+      be resumed or paused
+- [ ] The CLI `goal` command, then the desktop panel (English only; translations in
+      storytold/craft-i18n)
+
+### R2.12 More asset providers and asset types
+Owner: open · Status: todo
+Let a build make speech, sound effects and music as well as pictures and 3D models, from more
+providers, with the provider and model chosen for each asset type in each project. The goals
+come from #503, which isn't merged as it is; its review says what in it can be reused. A line
+per PR.
+- [ ] Choose the provider and model for each asset type in a project, from each provider's live
+      model list, fal and ComfyUI included. The model list is cached per account, not only per
+      provider and type
+- [ ] Speech, sound-effect and music tools, each result saved with its receipt before the file is
+      published, and never over a file that's already there
+- [ ] A Scenario provider (pictures), its dry run checked against Scenario's documented responses
+- [ ] An ElevenLabs provider (speech, sound effects, music), its credit rates taken from its
+      published prices
+- [ ] Limits for each asset type, in the unit the provider bills (dollars or credits), after
+      R5.3's spending decision. `project_assets_budget` keeps working: it maps onto the new limits,
+      or is deprecated in a step of its own
+- [ ] A failed paid call to Scenario or ElevenLabs is still counted, as fal's is (#2725)
+- [ ] A live run of each provider with a real key (R5.7)
+
+### R2.13 Right-to-left interface languages
 Owner: maintainers · Status: in progress
 First right-to-left language support (Hebrew and the shared RTL text, wrapping, and font pipeline).
 - [x] Core right-to-left UI support: `is_rtl_code`/`is_rtl` detection, legacy `iw` → `he`
@@ -3091,9 +3218,13 @@ Owner: open · Status: in progress
       room, with honest coverage and no pseudo-C at first (#175, third PR); until then
       `image::mode_for` still maps WebAssembly to no mode.
 
+- [x] Triage of a file with no target kind of its own (a squashfs or ext image, an `.xz`, `.bz2` or `.gz` stream, a firmware dump) suggests `firmware_regions_list` beside the raw bytes, since that scan reads all of them; it used to suggest only the raw bytes
+      — claimed: Agapenordev, branch bugfix/r3.11-triage-suggests-firmware-scan
 ### R3.12 Format parser correctness
 
 Owner: open · Status: in progress
+- [x] Read Python 3.14 marshal TYPE_SLICE (`:`) as a non-sequence value (`Value::Other`) instead of a 3-element sequence, so slice constants are no longer mistaken for tuples.
+      — claimed: Chr0mium24, branch bugfix/r3.12-python-3-14-slices-type-slice-are-exposed-as
 - [ ] Read released Python 3.15 bytecode and its marshal frozen-dictionary constants,
       preserving the pre-release boundary and bounded code inventory (#2365).
       — claimed: Afloat16, branch feature/r3.12-python315-bytecode
@@ -3116,8 +3247,20 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-zip64-prefix-recovery-20261111
 - [x] Preserve fractional seconds when projecting binary plist dates and keyed-archive NSDate values, including dates before the reference epoch and rounding across a day boundary.
       — claimed: Afloat16, branch bugfix/r3.12-plist-fractional-dates-20261111
+- [x] Round a binary plist date's microseconds to the even one on an exact tie, as `datetime.timedelta` and
+      python3 `plistlib` do, so 2.5e-6 seconds reads `2001-01-01T00:00:00.000002Z` instead of `…000003Z`.
+      — claimed: Chr0mium24, branch bugfix/r3.12-round-binary-plist-date-microseconds-half-to
 - [x] Mark Python code inventories as cut short whenever a name or constant is shortened, and count truncation markers in the retained-text budget.
       — claimed: Afloat16, branch bugfix/r3.12-pyc-truncated-text-evidence-20261110
+- [x] Read the marshal integer `-2**63` (`i64::MIN`) as `Value::Int(-9223372036854775808)` instead of dropping it as `Value::Other`, by accumulating its magnitude as `u128` and checking it fits `i64` (for example the marshal encoding `l\xfb\xff\xff\xff\x00\x00\x00\x00\x08\x00`).
+      — claimed: Chr0mium24, branch bugfix/r3.12-the-integer-2-63-i64-min-is-dropped-as-value
+- [x] Decode Python marshal TYPE_ASCII / TYPE_SHORT_ASCII strings (`a`, `A`, `z`, `Z`) byte-by-byte as Latin-1 instead of UTF-8, so a 0xE9 byte yields U+00E9 rather than U+FFFD.
+      — claimed: Chr0mium24, branch bugfix/r3.12-type-ascii-type-short-ascii-a-a-z-z-are-decod
+- [x] Parse text-form Python floats and complex numbers (`f`/`x`) instead of skipping their text, so malformed `TYPE_FLOAT`/`TYPE_COMPLEX` payloads are rejected; e.g. marshal bytes `66 00` (`f`, length 0) now error instead of being accepted as an opaque value.
+      — claimed: Chr0mium24, branch bugfix/r3.12-text-form-floats-and-complex-numbers-f-x-are
+- [x] Decode marshal TYPE_UNICODE with UTF-8 surrogatepass, keeping lone surrogates in code-object
+      strings, names and filenames as `\uXXXX` escapes and rejecting truly invalid UTF-8.
+      — claimed: Chr0mium24, branch bugfix/r3.12-marshal-text-is-decoded-with-utf-8-lossy-mang
 - [x] Keep worker, service-worker and utility-process entry modules in their own execution role instead of inheriting the parent role through spawn edges.
       — claimed: Afloat16, branch bugfix/r3.12-worker-role-boundaries
 - [x] Point `js_ledger` `storage`, methodless `endpoint`, and listed `.node` expectations at their actual `AppGraph` `source_node` IDs, deduplicate candidate expectations by `expectation_id`, and aggregate all `Binding` records from the same owner without dropping later cases or hiding a failing verifier.
@@ -3129,8 +3272,16 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-node-sea-module-format-20261110
 - [x] Decode Swift concrete protocol conformances (`HC`) used as hidden generic arguments in types such as Coherence.CRRegister (the H operator), so symbols like PaperKit.Image.$bounds.getter decode.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-op-H
+- [x] Decode Swift generic specializations with the serialized kind `q`, so symbols such as `$sSmsE11removeFirstyySiFSS_Tgq5` read as `generic specialization <serialized, Swift.String> of (extension in Swift):Swift.RangeReplaceableCollection.removeFirst(Swift.Int) -> ()`.
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-generic-specialization-expected-a-generi
+- [x] Decode the "generic not re-abstracted" specialization (`TG`) in Swift symbols, including as the operand of partial apply forwarders, so symbols such as `$ss11_StringGutsV11withCStringyxxSPys4Int8VGKXEKlFxSRyAEGKXEfU_Si_TG5TA` read as `partial apply forwarder for generic not re-abstracted specialization <Swift.Int> of closure #1 …`, instead of `unsupported thunk or specialization`.
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-partial-apply-forwarder-unsupported-thun
 - [x] Decode Swift protocol metatypes (`pm`) as `P.Protocol` instead of `P.Type`; a metatype of an existential from `p` is a protocol metatype.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-metatype-protocol
+- [x] Decode Swift generic types whose generic signature follows the base type by attaching the trailing signature (`u`), so init symbols like `$sSBsEyxqd__cSBRd__lufC` render `(extension in Swift):Swift.BinaryFloatingPoint.init<A where A1: Swift.BinaryFloatingPoint>(A1) -> A`.
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-extension-in-expected-a-type
+- [x] Decode generic requirements on Swift protocol conformances (`TW`, and the conformance references used by descriptors), so symbols like `RangeReplaceableCollection.init() -> A in conformance < where A: Swift.RangeReplaceableCollection> Swift.Slice<A> : Swift.RangeReplaceableCollection in Swift` decode instead of failing with "expected a context".
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-protocol-witness-for-expected-a-context
 - [x] Deduplicate modules before queueing role propagation, so repeated imports do not exhaust the application graph's traversal limit before reachable modules receive their roles.
       — claimed: Afloat16, branch bugfix/r3.12-module-role-queue
 - [x] Resolve webpack module-loader calls by the wrapper parameter's binding, so nested parameters and local variables with the same name do not create dependency edges.
@@ -3158,6 +3309,10 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.12-js-eval-param-renaming-1115
 - [x] Decode Swift same-type generic requirements as `A == B` / `A.X == B` instead of rejecting them as unsupported requirement kinds.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-same-type-req
+- [x] Read nested-depth generic parameters (`d`) in Swift associated-type references (`Qy`), so symbols such as the `_poiy` infix generic specialization over a RangeReplaceableCollection decode instead of failing with "expected an index".
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-generic-specialization-expected-an-index
+- [x] Read a Swift conformance requirement whose protocol is spelled out as a module and a name instead of a protocol kind letter, so `$sSJ5write2toyxz_ts16TextOutputStreamRzlF` reads `Swift.Character.write<A where A: Swift.TextOutputStream>(to: inout A) -> ()`; a plain generic signature now lists the one parameter it declares (`<A where A1: Swift.Error>`), and a local variable's accessor reads `getter of x #1 : Swift.Bool in …`.
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-function-signature-specialization-expect
 - [x] Preserve void zero expressions when a with statement can dynamically resolve undefined.
       — claimed: Plastic-time, branch bugfix/r3.12-with-void-1116
 - [x] Keep sequence splitting from introducing JavaScript strict-mode directives.
@@ -3180,6 +3335,8 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.12-js-cts-commonjs
 - [x] Swift extensions with a generic signature print their constraints on the extended type: `…rlE` as `Type< where A: P>` (`r` was rejected as unsupported) and `…lE` as `Type<A where A: P>` (the constraints were dropped).
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-constrained-ext
+- [x] Swift function signature specializations decode. A symbol ending `Tf` reads as `function signature specialization <Arg[1] = Dead> of …` around the function before it, one entry per argument and one for the return, so `$sSS8_copyingyS2SFZTf4nd_n` reads `function signature specialization <Arg[1] = Dead> of static Swift.String._copying(Swift.String) -> Swift.String` instead of reporting an unsupported thunk. The function such a symbol names now prints as `swift-demangle` prints it: a local variable's accessor before its name (`getter of x #1 : Swift.Int`) and one declared parameter for a generic signature that spells out no parameter count (`merge<A where A1: Swift.Sequence, …>`).
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-function-signature-specialization-unsupp
 - [x] Reject physical line breaks in regular GraphQL strings, including after a backslash.
       — claimed: Plastic-time, branch bugfix/r3.12-graphql-string-line-breaks
 - [x] Keep escaped triple quotes inside GraphQL block strings when reading operations.
@@ -3230,6 +3387,10 @@ Owner: open · Status: in progress
       preserve complete member identities and report a partial listing when the byte budget is reached.
       Extract recovered members with partial coverage and no claimed total when a listing is incomplete.
       — claimed: Afloat16, branch bugfix/r3.12-asar-path-budget-20261110
+- [x] Decode ASAR header JSON bytes that are not valid UTF-8 lossily, turning invalid bytes (e.g. 0xff
+      in a filename like `a\xffb.txt`) into U+FFFD, so Electron-compatible archives are listed and
+      extracted instead of being rejected as invalid JSON.
+      — claimed: Chr0mium24, branch bugfix/r3.12-header-json-bytes-that-are-not-valid-utf-8-ar
 - [x] Keep embedded Godot pack tables and member reads before the executable's pack trailer.
       — claimed: Afloat16, branch bugfix/r3.12-godot-trailer-boundary-20261109
       Source `9744a0569a7c`; [format checks](https://github.com/Afloat16/claude-mem/actions/runs/42633003467/job/129213811429) and [compatibility gates](https://github.com/Afloat16/claude-mem/actions/runs/42642583301/job/129247271153) passed.
@@ -3288,17 +3449,53 @@ Owner: open · Status: in progress
       — claimed: AlexJoaquimPereira, branch bugfix/r3.12-sqlite-real-text
 - [x] Preserve decimal literal spelling when filling a missing TEXT field from a SQLite default with digit separators.
       — claimed: Afloat16, branch bugfix/r3.12-sqlite-added-default-spellings
+- [x] Keep a numeric DEFAULT literal's own spelling when it fills a row written before
+      `ALTER TABLE … ADD COLUMN b TEXT DEFAULT 1e3`: that old row reads `1e3`, as SQLite does,
+      instead of the reformatted REAL text `1000.0` (so `.5` stays `.5`, `5.` stays `5.`, and
+      `9223372036854775808` stays itself); an integer that fits in 64 bits still reads plainly
+      (`007` is `7`, and `1_0.5` still reads `10.5`). This corrects the REAL-text rewrite for
+      these old rows.
+      — claimed: Chr0mium24, branch bugfix/r3.12-preserve-a-numeric-default-literal-s-spelling
 - [x] Read a signed quoted numeric default with SQLite's coercion before the column's affinity:
       `DEFAULT -'1e3'` is '-1000.0' on TEXT and -1000 on INTEGER, and `DEFAULT -'1.50'` is '-1.5';
       integer text keeps integer formatting. The quoted text is coerced to an INTEGER or REAL
       before affinity, and TEXT's REAL value uses SQLite's REAL text form.
       — claimed: AlexJoaquimPereira, branch bugfix/r3.12-sqlite-signed-quoted
+- [x] Apply SQLite's numeric coercion to a bare signed blob default: `DEFAULT -X'41'` (the bytes
+      "A") fills an old row with 0 instead of NULL, `DEFAULT -X'32'` with -2, and
+      `DEFAULT -X'2d33'` with 3 because the bytes "-3" are negated. The blob's bytes are read as
+      text, their leading number (zero when none starts them) is negated, and the column's
+      affinity applied, so a REAL column reads 0.0 and a TEXT column '0'.
+      — claimed: Chr0mium24, branch bugfix/r3.12-apply-numeric-coercion-to-a-bare-signed-blob
+- [x] Keep the integer result of a signed quoted DEFAULT whose text is an integral float:
+      `DEFAULT -'1e3'` on a BLOB or untyped column fills an old (pre-ALTER) row with INTEGER -1000
+      instead of REAL -1000.0, TEXT keeps '-1000', and REAL keeps -1000.0; an integral float only
+      stays an integer inside ±2^51 (so `DEFAULT -'2251799813685248.0'` stays REAL -2.25e15
+      while `DEFAULT -'-2251799813685248.0'` becomes INTEGER 2251799813685248), as SQLite's
+      old-row default application does.
+      — claimed: Chr0mium24, branch bugfix/r3.12-keep-the-integer-result-of-a-signed-quoted-de
+- [x] Serialize non-finite REAL cell values (+Inf, -Inf, NaN) as their SQLite text form ('Inf',
+      '-Inf', 'NaN') instead of JSON null, so they stay distinct from a SQL NULL in row JSON;
+      finite REALs remain JSON numbers. SQLite stores +/-Inf in a REAL column and NaN becomes NULL,
+      but a hostile record can hold NaN's eight bytes, which also becomes 'NaN'.
+      — claimed: Chr0mium24, branch bugfix/r3.12-serialize-non-finite-real-cell-values-without
+- [x] Do not wrap a signed quoted default whose magnitude is 2**63 back into an INTEGER:
+      `DEFAULT -'9223372036854775808'` on a NUMERIC column fills an old (pre-ALTER) row with REAL
+      -9.223372036854776e18 instead of INTEGER -9223372036854775808, because SQLite converts
+      the positive text to REAL first and the negation stays REAL.
+      — claimed: Chr0mium24, branch bugfix/r3.12-do-not-wrap-a-signed-quoted-i64-min-magnitude
 - [x] Whole numbers in SQLite REAL columns read as REAL: SQLite stores a REAL with no fractional
       part as an integer and turns it back into a REAL when it reads the column, so a REAL, FLOAT
       or DOUBLE column holding 1.0 shows 1.0 instead of 1.
       — claimed: Chr0mium24, branch bugfix/r3.12-sqlite-real-affinity
 - [x] Tokenize tight SQLite `CREATE TABLE` identifiers, declared type spans, adjacent column constraints, signed or leading-dot `DEFAULT` clauses (`DEFAULT-5`, `DEFAULT.5`), and semicolon-terminated table options (`STRICT;`, `WITHOUT ROWID;`) without whitespace (#2108). — claimed: Plastic-time, branch bugfix/r3.12-sqlite-tight-type-and-clause-tokens
 - [x] Read `DEFAULT+X'41'` as the blob, and bare `DEFAULT` words with non-ASCII characters or a later `$` as their text, as SQLite does for rows written before the column was added, and skip a byte order mark where a token starts; the `--` after `e` fixture is DDL SQLite creates (#2108 follow-up). — claimed: Plastic-time, branch bugfix/r3.12-sqlite-default-followups
+- [x] Fill an added SQLite column whose DEFAULT wraps its literal in any number of redundant
+      parentheses (`DEFAULT ((5))`, `DEFAULT (((('x'))))`) with that literal, as SQLite reads
+      rows written before the column existed; they showed NULL with the note until this change. A
+      parenthesized expression (`DEFAULT ((5+1))`) and a sign outside the parentheses
+      (`DEFAULT (-(5))`) still show NULL with the note.
+      — claimed: Chr0mium24, branch bugfix/r3.12-evaluate-nested-parentheses-around-a-default
 - [x] A SQLite schema whose `sqlite_schema` b-tree couldn't be read whole (an unreadable child
       page or row, a page of the wrong kind, a walk budget spent) was listed as complete: the
       overview dropped the walk's `incomplete` flag and notes. `schema_truncated` is now set for
@@ -3366,12 +3563,18 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-der-verification-fields
 - [x] Reject certificates whose signed signature-algorithm OID conflicts with the outer algorithm before reporting a verified signature.
       — claimed: Afloat16, branch bugfix/r3.12-certificate-signature-oids-20261110
+- [x] Print certificate serial numbers as signed integers, dropping a leading `00` sign octet and keeping the `-` of a negative value (`00 80` reads `80`, `ee` reads `-12`).
+      — claimed: Chr0mium24, branch bugfix/r3.12-certificate-serial-is-printed-as-raw-integer
 - [x] Decode complete BMPString and UniversalString values, legacy TeletexString as Latin-1 and the supported ASCII name strings; retain malformed or unknown values as hexadecimal DER instead of lossy text.
       — claimed: Afloat16, branch bugfix/r3.12-certificate-name-identity
 - [x] Distinguish literal punctuation and multi-valued attributes in the displayed X.509 issuer and subject.
       — claimed: Afloat16, branch bugfix/r3.12-certificate-name-rendering
+- [x] Decode DER OBJECT IDENTIFIER arcs larger than u64 (e.g. 2.25.<UUID>) as decimal strings instead of reporting "invalid".
+      — claimed: Chr0mium24, branch bugfix/r3.12-oids-with-an-arc-above-u64-are-reported-as-in
 - [x] Match CMS signer certificates by issuer and serial number or subject key identifier; leave absent matches unknown instead of selecting an unrelated certificate and chain.
       — claimed: Afloat16, branch bugfix/r3.12-cms-signer-identities-20261110
+- [x] Resolve CMS signer certificates when the SignerInfo issuer Name is a case-insensitive, string-type-equivalent re-encoding (different ASN.1 string tag or letter case), such as a UTF8String CN re-encoded as PrintableString or a lower-cased common name, instead of requiring byte-identical DER.
+      — claimed: Chr0mium24, branch bugfix/r3.12-signer-certificate-lookup-compares-issuer-nam
 - [x] Read HTTP Host fields only from the header section.
       — claimed: Afloat16, branch bugfix/r3.12-http-host-boundary-20261105
 - [x] Select certificate issuers by successful signature verification among matching names, follow self-issued key rollover, and report interrupted chains as incomplete.
@@ -3585,6 +3788,10 @@ Owner: open · Status: in progress
       "lazy cache variable for type metadata for RealityKit.__RKEntityTriggerSpecification" where
       `swift-demangle` prints `type metadata singleton initialization cache for …`.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-singleton-cache
+- [x] Swift metadata instantiation caches for nested generic types decode. A symbol such as
+      `$sSD4KeysVyxq__GSlsMcMK` reads "metadata instantiation cache for protocol conformance
+      descriptor for [A : B].Keys : Swift.Collection in Swift" instead of "expected a type".
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-metadata-instantiation-cache-expected-a-
 - [x] Swift one-time initialization symbols name the variable. `WZ` and `Wz` were invalid; they now
       read "one-time initialization function for" and "one-time initialization token for" followed
       by the variable's name, as `swift-demangle` prints them. For example
@@ -3865,6 +4072,8 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.12-squashfs-table-bounds
 - [x] Require each raw or decoded file block to cover exactly its logical range, including the partial final block, so short blocks cannot shift later contents and long blocks cannot be hidden by truncation.
       — claimed: Afloat16, branch bugfix/r3.12-squashfs-block-output-size-20261110
+- [x] Keep a SquashFS entry's declared file size even when its bytes are not recovered within the byte budget, so a 300 MiB file skipped by the 256 MiB `max_file_bytes` limit is still listed as 314572800 bytes.
+      — claimed: Chr0mium24, branch bugfix/r3.12-squashfs-entry-size-comes-from-recovered-byte
 - [x] The firmware scan gave a squashfs 2.x or 3.x region the block size read at offset 12, which
       is the uid table's start in those versions (`block_size` is there only in version 4): it
       reads the 32-bit `block_size` they keep at offset 51, in either byte order, and leaves it
@@ -3901,8 +4110,12 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-filesystem-page-visits-20261110
 - [x] Read JFFS2 node, inode and directory integers in the filesystem byte order, including images with erased leading space, and disclose mixed byte orders.
       — claimed: Afloat16, branch feature/r3.12-jffs2-big-endian-20261110
+- [x] Resynchronise the JFFS2 node scan past unrecognised bytes instead of stopping at the first non-magic, non-padding byte, so a damaged erase block no longer hides later blocks; report the damage and mark recovery incomplete.
+      — claimed: Chr0mium24, branch bugfix/r3.12-jffs2-node-scan-stops-at-the-first-unrecognis
 - [x] Read ROMFS names at the configured name-length limit.
       — claimed: Plastic-time, branch rrfz/bugfix-r3.12-romfs-name-20261110
+- [x] Report ROMFS hard-link entries (type 0) as the target file by resolving spec_info to the target header (bounded, cycle-checked), so every extra link keeps the file kind, size (for example 12 bytes) and data.
+      — claimed: Chr0mium24, branch bugfix/r3.12-romfs-hard-link-entries-type-0-are-reported-a
 - [x] Read regular ext4 inline files up to the 60-byte inode payload while preserving byte budgets; unsupported inline continuations and directory layouts remain explicitly unrecovered.
       — claimed: Afloat16, branch feature/r3.12-ext4-small-inline-files-20261110
 - [x] Read big-endian cramfs inode fields and block pointers so files and links recover like little-endian images.
@@ -3970,6 +4183,8 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-java-descriptor-boundary
 - [x] Report incomplete Java class attribute tables while keeping readable attributes.
       — claimed: Plastic-time, branch bugfix/r3.12-java-truncated-attributes
+- [x] Return exception type names (a method's declared `throws` list and each `Code` exception-table catch type) as dotted names (e.g. `java.io.IOException`), instead of internal slashed names.
+      — claimed: Chr0mium24, branch bugfix/r3.12-exception-type-names-are-returned-as-internal
 - [x] Validate complete JVM switch payloads before reserving pairs, and reject duplicate or descending lookup keys instead of emitting invalid control-flow facts.
       — claimed: Afloat16, branch bugfix/r3.12-java-switch-tables-20261110
 - [x] Stop JVM bytecode decoding on invalid primitive array type codes or zero-dimensional multidimensional allocations while retaining valid allocations.
@@ -4122,6 +4337,8 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-car-glyph-attributes
 - [x] Reject malformed ASAR directory, link and file nodes instead of listing fabricated empty files.
       — claimed: Afloat16, branch bugfix/r3.12-asar-node-shapes-20261109
+- [x] Accept an ASAR file size written as an integral JSON number spelling such as 5.0, 5e0, 50e-1 or -0, so `/a.txt` with `"size": 5.0` reads with size 5 and its bytes extract as `hello`.
+      — claimed: Chr0mium24, branch bugfix/r3.12-a-file-size-written-with-a-non-integer-json-n
       Source [`351002ea`](https://github.com/Afloat16/craft-anything/commit/351002eab7e69791a9eb6cd3764c35e1c3cbc130) passed [formats tests, fmt and clippy](https://github.com/Afloat16/claude-mem/actions/runs/42636776430/job/129226891843)
       and [layers, locks, secret scanning, wasm checks and Cargo.lock stability](https://github.com/Afloat16/claude-mem/actions/runs/42640688213/job/129240669663).
       The [unchanged-code baseline](https://github.com/Afloat16/claude-mem/actions/runs/42636776430/job/129226895582) reproduces the new regression cases.
@@ -4183,6 +4400,10 @@ Owner: open · Status: in progress
       priority passes so each right-hand module is claimed at most once and lower-priority
       matches cannot steal later exact-path or higher-tier pairs.
       — claimed: Plastic-time, branch bugfix/r3.12-js-compare-exclusive-tiers
+- [x] Index each `js_compare` priority pass by key, and take each module's name without its build
+      hash once, so `app_graphs_compare` and `js_exports_compare` don't rescan the right-hand
+      modules for every left-hand module; tier order and first-free pairing stay the same (#2371).
+      — claimed: bflatastic, branch bugfix/r3.12-indexed-module-comparison
 - [x] Preserve non-empty and distinct vendor versions across duplicate markers or banners in
       `js_compare::compare_versions` so trailing empty or later versions do not overwrite
       earlier version evidence.
@@ -4198,6 +4419,18 @@ Owner: open · Status: in progress
       `_$sSa5countSivgs5UInt8V_Tg5` (`generic specialization <Swift.UInt8> of Swift.Array.count.getter : Swift.Int`)
       decode. Other rendering (no `(extension in …)` prefix, unsupported manglings reported invalid) is unchanged.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-generic-spec
+- [x] Decode Swift generic specializations that use the other kind letter: a symbol ending `TB<n>` reads
+      as `generic specialization <T> of …`, the same text `swift-demangle` prints for the `Tg<n>`
+      spelling of the same symbol, instead of `unsupported thunk or specialization`. For example
+      `_$s12_RegexParser13_ASTPrintablePAAE5_dumpSSyFAA3ASTV11AlternationV_TB5` reads
+      `generic specialization <_RegexParser.AST.Alternation> of (extension in _RegexParser):_RegexParser._ASTPrintable._dump() -> Swift.String`.
+      Other rendering (multi-argument specializations, the `q` serialized flag, `Tt<n>` thunk
+      spellings, no `(extension in …)` prefix) is unchanged.
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-generic-specialization-unsupported-thunk
+- [x] Decode Swift generic specializations with more than one type argument: a symbol such as
+      `_$sSDyq_SgxcisSS_ypTg5` reads `generic specialization <Swift.String, Any> of Swift.Dictionary.subscript.setter : (A) -> B?`
+      instead of `invalid`, with the operands swift-demangle prints, joined by commas.
+      — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-generic-specialization-generic-specializ
 
 - [x] `fD` on a non-class Swift type now reads `deinit` instead of `__deallocating_deinit`: non-class contexts (structs, enums, protocols and their extensions) use `deinit`, while classes keep `__deallocating_deinit`. Example: `_$s13HomeDataModel8StreamedVfD` -> `HomeDataModel.Streamed.deinit`.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-struct-deinit
@@ -4278,6 +4511,11 @@ Owner: open · Status: in progress
 
 - [x] Swift parameter pack and value pack types decode: `Qp` becomes `repeat …`, a pack-element list becomes `Pack{…}` (including `Pack{}`), and pack element types pass through. Before, all of these were rejected as “unsupported associated type”.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-packs
+- [x] Parse Electron ASAR header JSON with serde_json's recursion limit disabled and a bounded nesting guard, so archives nested ~62 levels deep (each directory costing two JSON containers) are listed with all 63 entries instead of `BadJson("recursion limit exceeded")`; deeper archives are still refused as hostile input.
+      — claimed: Chr0mium24, branch bugfix/r3.12-header-json-is-parsed-with-serde-json-s-defau
+
+- [x] Directory nodes in Electron ASAR archives now carry the header's optional `unpacked` flag instead of always `false`, so an `asar pack --unpack-dir nat` header with `{"files":{"nat":{"unpacked":true,"files":{...}}}}` yields `AsarEntry { path: "nat", kind: Directory, unpacked: true }`.
+      — claimed: Chr0mium24, branch bugfix/r3.12-directory-nodes-marked-unpacked-true-every-as
 ### R3.13 Web inspection correctness
 Owner: open · Status: in progress
 - [x] Decode character references in HTML page titles before returning their displayed text.

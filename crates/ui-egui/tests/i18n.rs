@@ -130,6 +130,7 @@ fn chinese_startup_language_menu_and_saved_selection() {
         ("de", "Deutsch", "Sprache"),
         ("fr", "Français", "Langue"),
         ("he", "עברית", "שפה"),
+        ("it", "Italiano", "Lingua"),
         ("ja", "日本語", "言語"),
         ("ka", "ქართული", "ენა"),
         ("ko", "한국어", "언어"),

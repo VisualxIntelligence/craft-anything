@@ -38,3 +38,8 @@ fn associated_type_base_must_be_a_type() {
     invalid("$sSiN7ElementSTQx");
     invalid("$sSiN7ElementQx");
 }
+
+#[test]
+fn qz_supports_protocol_qualifier() {
+    assert_eq!(dm("$ss5SIMD2V8_storage0A7Storages10SIMDScalarPQzvg"), "Swift.SIMD2._storage.getter : A.Swift.SIMDScalar.SIMD2Storage");
+}

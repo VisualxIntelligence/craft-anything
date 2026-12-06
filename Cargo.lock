@@ -1320,13 +1320,14 @@ dependencies = [
 
 [[package]]
 name = "craft-anything"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "craft-anything-ai",
  "craft-anything-engine",
  "craft-anything-platform",
  "craft-anything-setup",
  "craft-anything-ui-egui",
+ "craft-nightly",
  "eframe",
  "log",
  "rfd",
@@ -1336,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "craft-anything-ai"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "craft-anything-engine",
@@ -1361,7 +1362,7 @@ dependencies = [
 
 [[package]]
 name = "craft-anything-analysis"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "craft-anything-disasm",
  "craft-anything-evidence",
@@ -1374,7 +1375,7 @@ dependencies = [
 
 [[package]]
 name = "craft-anything-cli"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "clap",
  "craft-anything-ai",
@@ -1394,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "craft-anything-disasm"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "craft-anything-formats",
  "craft-anything-testkit",
@@ -1409,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "craft-anything-engine"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -1441,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "craft-anything-engines"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "craft-anything-evidence",
@@ -1466,7 +1467,7 @@ dependencies = [
 
 [[package]]
 name = "craft-anything-evidence"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "hex",
  "serde",
@@ -1477,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "craft-anything-formats"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "bzip2-rs",
  "craft-android-res",
@@ -1521,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "craft-anything-js"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "craft-anything-formats",
  "craft-anything-testkit",
@@ -1542,7 +1543,7 @@ dependencies = [
 
 [[package]]
 name = "craft-anything-mcp"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "craft-anything-engine",
  "craft-anything-evidence",
@@ -1557,8 +1558,9 @@ dependencies = [
 
 [[package]]
 name = "craft-anything-platform"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
+ "base64 0.22.1",
  "craft-anything-evidence",
  "hex",
  "log",
@@ -1580,7 +1582,7 @@ dependencies = [
 
 [[package]]
 name = "craft-anything-setup"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "craft-anything-engine",
  "craft-anything-engines",
@@ -1599,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "craft-anything-testkit"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "miniz_oxide 0.8.9",
  "p256 0.13.2",
@@ -1612,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "craft-anything-ui-egui"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "arboard",
  "craft-anything-ai",
@@ -1639,7 +1641,7 @@ dependencies = [
 
 [[package]]
 name = "craft-anything-web"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "craft-anything-analysis",
  "craft-anything-evidence",
@@ -1751,6 +1753,14 @@ dependencies = [
  "chrono",
  "craft-codepage",
  "encoding_rs",
+]
+
+[[package]]
+name = "craft-nightly"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=1f6c3a21f85ed96f8fd4ddd5a959d4e1edbedb24#1f6c3a21f85ed96f8fd4ddd5a959d4e1edbedb24"
+dependencies = [
+ "winsafe",
 ]
 
 [[package]]
@@ -9338,7 +9348,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "craft-anything-engine",
  "proc-macro2",

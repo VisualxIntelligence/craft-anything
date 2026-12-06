@@ -146,3 +146,6 @@ the engine store
 a standard install folder
 an unpacked copy
 Ghidra {version}: {path}, from {source}.
+Some searches didn't finish, so something may be missing: {searches}.
+coding agents other than OpenCode
+the server at {address}

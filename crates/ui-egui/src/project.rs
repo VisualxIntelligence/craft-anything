@@ -931,6 +931,8 @@ fn plan(feed: &[FeedItem]) -> Option<&[PlanStep]> {
 /// the plan to another height (#826), and the least they can be dragged to.
 const PLAN_HEIGHT: f32 = 240.0;
 const PLAN_MIN: f32 = 48.0;
+/// Where the height the plan's steps were shown at is kept between frames.
+const PLAN_SHOWN: &str = "plan-steps-shown";
 
 /// The divider between the feed and the plan. Dragging it (or Up and Down while it has focus)
 /// sets how tall the plan's steps are, kept across restarts; a double-click goes back to the usual
@@ -952,7 +954,11 @@ fn plan_divider(ui: &mut Ui, t: &Tokens, height: &mut Option<f32>, shown: f32) {
         *height = None;
     } else if by != 0.0 {
         let most = (ui.ctx().content_rect().height() * 0.6).max(PLAN_MIN);
-        *height = Some((height.unwrap_or(shown) + by).clamp(PLAN_MIN, most));
+        // Shrinking starts from the height shown, since a small window may cap a taller saved
+        // one (#2597); growing keeps that saved height for when the window grows.
+        let from = height.unwrap_or(shown);
+        let from = if by < 0.0 { from.min(shown) } else { from };
+        *height = Some((from + by).clamp(PLAN_MIN, most));
     }
 }
 
@@ -1057,7 +1063,8 @@ impl Facts {
             program: craft_anything_engine::outputs::launch_in(&dir, godot, cargo).is_some(),
             references: ws.references().len(),
             // Summed from +0.0: an empty f64 `sum()` is -0.0, shown as "$-0.00".
-            assets: (a.len(), a.iter().fold(0.0, |s, x| s + x.cost_usd)),
+            // A failed generation that may have been charged has a cost but no file.
+            assets: (a.iter().filter(|x| !x.file.is_empty()).count(), a.iter().fold(0.0, |s, x| s + x.cost_usd)),
             open_questions: craft_anything_ai::rebuild::self_check::open_questions(ws).into_iter().map(|u| u.question).collect(),
         }
     }
@@ -1163,7 +1170,7 @@ fn asset_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     ui.add_space(theme::space::SM);
     crate::engine_ui::assets_toggle(app, ui, ws.manifest.generate_assets);
     let (n, spent) = app.facts.assets;
-    if !ws.manifest.generate_assets && n == 0 {
+    if !ws.manifest.generate_assets && n == 0 && spent <= 0.0 {
         return;
     }
     ui.add_space(theme::space::SM);
@@ -1230,6 +1237,10 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         // Pinned plans, picture tiles and controls share the same height as the draft. Use
         // their measured height so a draft cannot grow into space they already occupy.
         let text_limit = room_for_feed_and_composer - min_feed - (comp_h - text_h);
+        // A pinned plan's steps get what's left after everything else, so in a small window they
+        // scroll instead of pushing the prompt box's controls out of sight.
+        let plan_shown = ui.data(|d| d.get_temp::<f32>(egui::Id::new(PLAN_SHOWN))).unwrap_or(PLAN_HEIGHT);
+        let limits = Room { pane: available, text: text_limit, plan: (room_for_feed_and_composer - min_feed - (comp_h - plan_shown)).max(0.0) };
         let feed_h = (room_for_feed_and_composer - comp_h).max(min_feed);
         let rest = Vec2::new(width, feed_h);
         let feed_area = ui.allocate_ui_with_layout(rest, egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -1258,7 +1269,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         let r = egui::ScrollArea::vertical().id_salt("project-composer").min_scrolled_height(0.0).max_height(room).auto_shrink([false, true]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(pad);
-                ui.vertical(|ui| composer(app, ui, max_w, &t, waiting.last(), available, text_limit)).inner
+                ui.vertical(|ui| composer(app, ui, max_w, &t, waiting.last(), &limits)).inner
             })
             .inner
         });
@@ -2220,17 +2231,25 @@ fn waiting_notes(app: &mut CraftApp, ui: &mut Ui, waiting: &[Note], t: &Tokens) 
     }
 }
 
-fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waiting: Option<&Note>, pane_height: f32, text_limit: f32) -> f32 {
+/// The heights the composer has to fit in: the pane's, and the most its draft and its pinned
+/// plan's steps may take.
+struct Room {
+    pane: f32,
+    text: f32,
+    plan: f32,
+}
+
+fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waiting: Option<&Note>, room: &Room) -> f32 {
     let running = app.running();
     if let Some(steps) = plan(&app.state.feed).filter(|p| running || p.iter().any(|s| s.status != PlanStatus::Done)) {
         let began = app.open_run().filter(|_| running).map(RebuildRun::started);
         let mut fold = false;
-        let shown_id = egui::Id::new("plan-steps-shown");
+        let shown_id = egui::Id::new(PLAN_SHOWN);
         let mut height = app.state.plan_height;
         ui.allocate_ui(Vec2::new(width, 0.0), |ui| {
             let shown = ui.data(|d| d.get_temp::<f32>(shown_id)).unwrap_or(PLAN_HEIGHT);
             plan_divider(ui, t, &mut height, shown);
-            fold = checklist(ui, steps, t, began, !running, height.unwrap_or(PLAN_HEIGHT), shown_id);
+            fold = checklist(ui, steps, t, began, !running, height.unwrap_or(PLAN_HEIGHT).min(room.plan), shown_id);
         });
         app.state.plan_height = height;
         if fold {
@@ -2298,8 +2317,8 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
                 name: "Ask for a change",
                 hint,
                 min_rows: 2,
-                viewport_height: prompt_box::ViewportHeight::Pane(pane_height),
-                text_height_limit: Some(text_limit),
+                viewport_height: prompt_box::ViewportHeight::Pane(room.pane),
+                text_height_limit: Some(room.text),
                 attach: Some(&attach_tip),
                 previews: &previews,
                 // The one way to pause (Continue picks up where it stopped).

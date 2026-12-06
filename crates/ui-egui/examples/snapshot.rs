@@ -191,7 +191,11 @@ fn main() {
             },
             |harness| {
                 use egui_kittest::kittest::Queryable as _;
-                harness.get_by_value("English").click();
+                let current = craft_anything_ui_egui::i18n::LANGUAGES
+                    .iter()
+                    .find(|lang| lang.code == craft_anything_ui_egui::i18n::language())
+                    .map_or("English", |lang| lang.name);
+                harness.get_by_value(current).click();
                 harness.step();
                 // The list fades in on the clock.
                 std::thread::sleep(std::time::Duration::from_millis(200));
@@ -216,7 +220,7 @@ fn main() {
             },
             |harness| {
                 use egui_kittest::kittest::Queryable as _;
-                harness.get_by_label("Help").click();
+                harness.get_by_label(&craft_anything_ui_egui::i18n::tr("Help")).click();
                 harness.step();
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 for _ in 0..12 {
