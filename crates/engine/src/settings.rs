@@ -353,18 +353,25 @@ pub type SettingsStamp = (std::time::SystemTime, u64);
 /// `Some(value)` sets the field; `None` clears an optional field (omitted in TOML).
 /// `version` and `ai` are excluded: `version` belongs to the file format, and `ai` is owned by the
 /// AI crate and saved directly through the session.
+/// Per-plugin `enabled` toggles are tracked by plugin ID rather than replacing `plugins.mcp` /
+/// `plugins.wasm` wholesale, so external plugin additions survive and removed plugins are never
+/// restored.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PendingUiEdits {
     fields: std::collections::BTreeMap<Vec<String>, Option<toml::Value>>,
+    mcp_plugin_enabled: std::collections::BTreeMap<String, bool>,
+    wasm_plugin_enabled: std::collections::BTreeMap<String, bool>,
 }
 
 impl PendingUiEdits {
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty()
+        self.fields.is_empty() && self.mcp_plugin_enabled.is_empty() && self.wasm_plugin_enabled.is_empty()
     }
 
     pub fn clear(&mut self) {
         self.fields.clear();
+        self.mcp_plugin_enabled.clear();
+        self.wasm_plugin_enabled.clear();
     }
 
     /// Record fields that differ between `base` and `edited` (ignoring `version` and `ai`),
@@ -376,8 +383,20 @@ impl PendingUiEdits {
         let toml::Value::Table(edited_table) = toml::Value::try_from(edited).map_err(|e| ToolError::new(ErrorCode::BadSettings, e.to_string()))? else {
             return Err(ToolError::new(ErrorCode::BadSettings, "Settings did not serialize as a table."));
         };
+        let mcp_path = vec!["plugins".to_string(), "mcp".to_string()];
+        let wasm_path = vec!["plugins".to_string(), "wasm".to_string()];
+        let mcp_toggles = if self.fields.contains_key(&mcp_path) { None } else { only_mcp_enabled_changes(&base.plugins.mcp, &edited.plugins.mcp) };
+        let wasm_toggles = if self.fields.contains_key(&wasm_path) { None } else { only_wasm_enabled_changes(&base.plugins.wasm, &edited.plugins.wasm) };
         let mut prefix = Vec::new();
-        diff_settings_tables(&mut prefix, &base_table, &edited_table, &mut self.fields);
+        diff_settings_tables(&mut prefix, &base_table, &edited_table, mcp_toggles.is_some(), wasm_toggles.is_some(), &mut self.fields);
+        match mcp_toggles {
+            Some(toggles) => self.mcp_plugin_enabled.extend(toggles),
+            None => self.mcp_plugin_enabled.clear(),
+        }
+        match wasm_toggles {
+            Some(toggles) => self.wasm_plugin_enabled.extend(toggles),
+            None => self.wasm_plugin_enabled.clear(),
+        }
         Ok(())
     }
 
@@ -385,19 +404,94 @@ impl PendingUiEdits {
     /// runtime-only flags) from `target`. When both `target` and these pending edits changed the
     /// same field, the user's pending UI edit wins.
     pub fn apply_to(&self, target: &Settings) -> Result<Settings, ToolError> {
-        if self.fields.is_empty() {
+        if self.is_empty() {
             return Ok(target.clone());
         }
-        let toml::Value::Table(mut table) = toml::Value::try_from(target).map_err(|e| ToolError::new(ErrorCode::BadSettings, e.to_string()))? else {
-            return Err(ToolError::new(ErrorCode::BadSettings, "Settings did not serialize as a table."));
+        let mut merged = if self.fields.is_empty() {
+            target.clone()
+        } else {
+            let toml::Value::Table(mut table) = toml::Value::try_from(target).map_err(|e| ToolError::new(ErrorCode::BadSettings, e.to_string()))? else {
+                return Err(ToolError::new(ErrorCode::BadSettings, "Settings did not serialize as a table."));
+            };
+            for (path, value) in &self.fields {
+                apply_settings_field(&mut table, path, value.as_ref());
+            }
+            let mut merged: Settings = table.try_into().map_err(|e: toml::de::Error| ToolError::new(ErrorCode::BadSettings, e.to_string()))?;
+            merged.engines.only_configured = target.engines.only_configured;
+            merged.not_loaded.clone_from(&target.not_loaded);
+            merged
         };
-        for (path, value) in &self.fields {
-            apply_settings_field(&mut table, path, value.as_ref());
+        for (id, &enabled) in &self.mcp_plugin_enabled {
+            for plugin in &mut merged.plugins.mcp {
+                if plugin.id == *id {
+                    plugin.enabled = enabled;
+                }
+            }
         }
-        let mut merged: Settings = table.try_into().map_err(|e: toml::de::Error| ToolError::new(ErrorCode::BadSettings, e.to_string()))?;
-        merged.engines.only_configured = target.engines.only_configured;
-        merged.not_loaded.clone_from(&target.not_loaded);
+        for (id, &enabled) in &self.wasm_plugin_enabled {
+            for plugin in &mut merged.plugins.wasm {
+                if plugin.id == *id {
+                    plugin.enabled = enabled;
+                }
+            }
+        }
         Ok(merged)
+    }
+}
+
+fn only_mcp_enabled_changes(base: &[crate::plugins::McpPlugin], edited: &[crate::plugins::McpPlugin]) -> Option<Vec<(String, bool)>> {
+    if base.len() != edited.len() {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(base.len());
+    let mut toggles = Vec::new();
+    for (b, e) in base.iter().zip(edited) {
+        if b.id != e.id || !seen.insert(b.id.as_str()) {
+            return None;
+        }
+        let mut same_except_enabled = b.clone();
+        same_except_enabled.enabled = e.enabled;
+        if same_except_enabled != *e {
+            return None;
+        }
+        if b.enabled != e.enabled {
+            toggles.push((e.id.clone(), e.enabled));
+        }
+    }
+    Some(toggles)
+}
+
+fn only_wasm_enabled_changes(base: &[crate::wasm_plugins::WasmPluginConfig], edited: &[crate::wasm_plugins::WasmPluginConfig]) -> Option<Vec<(String, bool)>> {
+    if base.len() != edited.len() {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(base.len());
+    let mut toggles = Vec::new();
+    for (b, e) in base.iter().zip(edited) {
+        if b.id != e.id || !seen.insert(b.id.as_str()) {
+            return None;
+        }
+        let mut same_except_enabled = b.clone();
+        same_except_enabled.enabled = e.enabled;
+        if same_except_enabled != *e {
+            return None;
+        }
+        if b.enabled != e.enabled {
+            toggles.push((e.id.clone(), e.enabled));
+        }
+    }
+    Some(toggles)
+}
+
+/// Compare two TOML values, treating any two `NaN` floats as equal so an untouched `nan` field
+/// (e.g. `budget_usd = nan`) is never recorded as a pending edit; everything else keeps derived
+/// equality.
+fn toml_values_equal(a: &toml::Value, b: &toml::Value) -> bool {
+    match (a, b) {
+        (toml::Value::Float(x), toml::Value::Float(y)) => (x.is_nan() && y.is_nan()) || x == y,
+        (toml::Value::Array(x), toml::Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| toml_values_equal(a, b)),
+        (toml::Value::Table(x), toml::Value::Table(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|yv| toml_values_equal(v, yv))),
+        _ => a == b,
     }
 }
 
@@ -410,6 +504,8 @@ fn diff_settings_tables(
     prefix: &mut Vec<String>,
     base: &toml::Table,
     edited: &toml::Table,
+    skip_mcp_plugins: bool,
+    skip_wasm_plugins: bool,
     out: &mut std::collections::BTreeMap<Vec<String>, Option<toml::Value>>,
 ) {
     for (key, edited_val) in edited {
@@ -417,11 +513,15 @@ fn diff_settings_tables(
             continue;
         }
         prefix.push(key.clone());
+        if (skip_mcp_plugins && prefix.as_slice() == ["plugins", "mcp"]) || (skip_wasm_plugins && prefix.as_slice() == ["plugins", "wasm"]) {
+            prefix.pop();
+            continue;
+        }
         match (base.get(key), edited_val) {
             (Some(toml::Value::Table(b)), toml::Value::Table(e)) => {
-                diff_settings_tables(prefix, b, e, out);
+                diff_settings_tables(prefix, b, e, skip_mcp_plugins, skip_wasm_plugins, out);
             }
-            (Some(b), e) if b == e => {}
+            (Some(b), e) if toml_values_equal(b, e) => {}
             (_, e) => insert_pending_field(out, prefix.clone(), Some(e.clone())),
         }
         prefix.pop();
@@ -432,6 +532,10 @@ fn diff_settings_tables(
         }
         if !edited.contains_key(key) {
             prefix.push(key.clone());
+            if (skip_mcp_plugins && prefix.as_slice() == ["plugins", "mcp"]) || (skip_wasm_plugins && prefix.as_slice() == ["plugins", "wasm"]) {
+                prefix.pop();
+                continue;
+            }
             insert_pending_field(out, prefix.clone(), None);
             prefix.pop();
         }
@@ -461,10 +565,27 @@ fn apply_settings_field(root: &mut toml::Table, path: &[String], value: Option<&
     }
 }
 
-/// Strictly read `path` before merging and saving pending UI edits: a missing regular file falls
-/// back to `fallback`, while a broken symlink, unreadable file, invalid UTF-8, malformed TOML, or
-/// newer-version file returns an error so the file on disk is never overwritten.
+/// Strictly read `path` before merging and saving pending UI edits: a genuinely absent path falls
+/// back to `fallback`, while a regular file that appeared after `NotFound` retries the strict read
+/// once, and a broken symlink, unreadable file, invalid UTF-8, malformed TOML, or newer-version
+/// file returns an error so the file on disk is never overwritten.
 pub(crate) fn read_for_merge_save(path: &Path, fallback: &Settings) -> Result<Settings, ToolError> {
+    read_for_merge_save_with(
+        path,
+        fallback,
+        &mut |p| std::fs::read(p),
+        &mut |p| std::fs::symlink_metadata(p).map(|meta| meta.file_type().is_symlink()),
+        &mut |p| std::fs::read_link(p).ok(),
+    )
+}
+
+fn read_for_merge_save_with(
+    path: &Path,
+    fallback: &Settings,
+    read_file: &mut dyn FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    is_symlink: &mut dyn FnMut(&Path) -> std::io::Result<bool>,
+    read_link: &mut dyn FnMut(&Path) -> Option<PathBuf>,
+) -> Result<Settings, ToolError> {
     if let Some(why) = &fallback.not_loaded {
         return Err(ToolError::new(ErrorCode::BadSettings, format!("Settings weren't saved: {why}, so these are defaults standing in for it."))
             .with_remediation("Nothing was written. Make that file readable or move it aside, then start Craft Anything again."));
@@ -476,16 +597,27 @@ pub(crate) fn read_for_merge_save(path: &Path, fallback: &Settings) -> Result<Se
         )
         .with_remediation("Update Craft Anything to change settings, or move config.toml aside to start fresh. Nothing was written."));
     }
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match link_without_target(path) {
-            None => return Ok(fallback.clone()),
-            Some(why) => {
-                return Err(ToolError::new(ErrorCode::BadSettings, format!("Settings weren't saved: {why}."))
-                    .with_remediation("Nothing was written. Restore that link's target or move the link aside."));
-            }
-        },
-        Err(e) => return Err(ToolError::io(path.display(), e)),
+    let mut retried = false;
+    let bytes = loop {
+        match read_file(path) {
+            Ok(bytes) => break bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match is_symlink(path) {
+                Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => return Ok(fallback.clone()),
+                Ok(false) => {
+                    if !retried {
+                        retried = true;
+                        continue;
+                    }
+                    return Err(ToolError::io(path.display(), e));
+                }
+                other => {
+                    let why = link_without_target_from(path, other, read_link(path)).unwrap_or_else(|| format!("{} couldn't be looked at", path.display()));
+                    return Err(ToolError::new(ErrorCode::BadSettings, format!("Settings weren't saved: {why}."))
+                        .with_remediation("Nothing was written. Restore that link's target or move the link aside."));
+                }
+            },
+            Err(e) => return Err(ToolError::io(path.display(), e)),
+        }
     };
     let text = std::str::from_utf8(&bytes).map_err(|e| {
         ToolError::new(ErrorCode::BadSettings, format!("{} isn't UTF-8 text: {e}", path.display()))
@@ -1575,5 +1707,145 @@ default = "Claude Code"
         std::fs::write(&target, "language = \"fr\"\n").unwrap();
         let s = Settings::load_from(&path);
         assert_eq!((s.language.as_str(), s.not_loaded), ("fr", None));
+    }
+
+    /// An untouched `budget_usd = nan` must not be recorded as a pending edit when another field
+    /// changes, so an external finite budget written on disk survives the merge.
+    #[test]
+    fn pending_ui_edits_treats_nan_budget_as_unchanged() {
+        let base = read_settings("[assets]\nbudget_usd = nan\n").unwrap();
+        assert!(base.assets.budget_usd.is_nan());
+        let mut edited = base.clone();
+        edited.language = "fr".into();
+
+        let mut pending = PendingUiEdits::default();
+        pending.record_diff(&base, &edited).unwrap();
+        assert!(!pending.is_empty());
+
+        let mut disk = Settings::default();
+        disk.assets.budget_usd = 25.0;
+        let merged = pending.apply_to(&disk).unwrap();
+        assert_eq!(merged.language, "fr");
+        assert_eq!(merged.assets.budget_usd, 25.0, "untouched NaN budget must not overwrite external finite budget");
+
+        // Explicitly replacing NaN with a finite budget IS recorded and applied.
+        let mut finite_edit = base.clone();
+        finite_edit.assets.budget_usd = 12.5;
+        let mut pending_finite = PendingUiEdits::default();
+        pending_finite.record_diff(&base, &finite_edit).unwrap();
+        let merged_finite = pending_finite.apply_to(&disk).unwrap();
+        assert_eq!(merged_finite.assets.budget_usd, 12.5);
+    }
+
+    /// Toggling a plugin's `enabled` flag merges by plugin ID so an external `plugins_add` of
+    /// plugin B survives disabling plugin A, and a plugin another writer removed is not restored.
+    #[test]
+    fn pending_ui_edits_merges_plugin_toggles_by_id() {
+        let plugin = |id: &str, enabled: bool| crate::plugins::McpPlugin {
+            id: id.into(),
+            name: None,
+            command: format!("{id}-mcp"),
+            args: Vec::new(),
+            env: Default::default(),
+            cwd: None,
+            url: None,
+            headers: Default::default(),
+            enabled,
+            consent: true,
+        };
+        let mut base = Settings::default();
+        base.plugins.mcp.push(plugin("alpha", true));
+        let mut edited = base.clone();
+        edited.plugins.mcp[0].enabled = false;
+
+        let mut pending = PendingUiEdits::default();
+        pending.record_diff(&base, &edited).unwrap();
+        assert!(!pending.is_empty());
+
+        // Case 1: external writer added plugin B while UI disabled plugin A -> both survive.
+        let mut disk_with_b = Settings::default();
+        disk_with_b.plugins.mcp.push(plugin("alpha", true));
+        disk_with_b.plugins.mcp.push(plugin("beta", true));
+        let merged = pending.apply_to(&disk_with_b).unwrap();
+        assert_eq!(merged.plugins.mcp.len(), 2);
+        assert_eq!(merged.plugins.mcp[0].id, "alpha");
+        assert!(!merged.plugins.mcp[0].enabled, "disabled plugin A stays disabled");
+        assert_eq!(merged.plugins.mcp[1].id, "beta");
+        assert!(merged.plugins.mcp[1].enabled, "externally added plugin B survives");
+
+        // Case 2: external writer removed plugin A and added plugin B -> A is not restored.
+        let mut disk_removed_a = Settings::default();
+        disk_removed_a.plugins.mcp.push(plugin("beta", true));
+        let merged = pending.apply_to(&disk_removed_a).unwrap();
+        assert_eq!(merged.plugins.mcp.len(), 1);
+        assert_eq!(merged.plugins.mcp[0].id, "beta");
+        assert!(merged.plugins.mcp[0].enabled);
+
+        // Same per-ID merge for WASM plugin toggles.
+        let wasm_plugin = |id: &str, enabled: bool| crate::wasm_plugins::WasmPluginConfig {
+            id: id.into(),
+            name: None,
+            path: PathBuf::from(format!("/plugins/{id}.wasm")),
+            enabled,
+        };
+        let mut wasm_base = Settings::default();
+        wasm_base.plugins.wasm.push(wasm_plugin("wa", true));
+        let mut wasm_edited = wasm_base.clone();
+        wasm_edited.plugins.wasm[0].enabled = false;
+        let mut wasm_pending = PendingUiEdits::default();
+        wasm_pending.record_diff(&wasm_base, &wasm_edited).unwrap();
+        let mut wasm_disk = Settings::default();
+        wasm_disk.plugins.wasm.push(wasm_plugin("wa", true));
+        wasm_disk.plugins.wasm.push(wasm_plugin("wb", true));
+        let merged_wasm = wasm_pending.apply_to(&wasm_disk).unwrap();
+        assert_eq!(merged_wasm.plugins.wasm.len(), 2);
+        assert!(!merged_wasm.plugins.wasm[0].enabled);
+        assert!(merged_wasm.plugins.wasm[1].enabled);
+    }
+
+    /// `read_for_merge_save` falls back to `fallback` only when the file is still absent; if a
+    /// regular file appeared after `NotFound`, it retries the strict read once and applies the
+    /// normal parse and version checks.
+    #[test]
+    fn read_for_merge_save_retries_when_regular_file_appears_after_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let fallback = Settings { language: "en".into(), ..Settings::default() };
+
+        // First-start: genuinely absent path uses fallback and saves cleanly.
+        let first = read_for_merge_save(&path, &fallback).unwrap();
+        assert_eq!(first, fallback);
+        first.save_to(&path).unwrap();
+        assert!(path.exists());
+
+        // Simulated race: first read returns NotFound, then a regular file is present.
+        let race_path = dir.path().join("raced.toml");
+        let run_race = |appeared: &'static [u8]| {
+            let mut reads = 0usize;
+            read_for_merge_save_with(
+                &race_path,
+                &fallback,
+                &mut |_| {
+                    reads += 1;
+                    if reads == 1 { Err(std::io::Error::from(std::io::ErrorKind::NotFound)) } else { Ok(appeared.to_vec()) }
+                },
+                &mut |_| Ok(false),
+                &mut |_| None,
+            )
+            .map(|s| (s, reads))
+        };
+
+        // Valid regular file appeared -> retried once and read strictly.
+        let (loaded, reads) = run_race(b"version = 3\ntheme = \"studio\"\n").unwrap();
+        assert_eq!(reads, 2);
+        assert_eq!(loaded.theme, "studio");
+
+        // Malformed regular file appeared -> retried once and refused with BadSettings.
+        let err = run_race(b"mode = [[[").unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadSettings);
+
+        // Newer-version regular file appeared -> retried once and refused with BadSettings.
+        let err = run_race(b"version = 99\nlanguage = \"ja\"\n").unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadSettings);
     }
 }

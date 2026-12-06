@@ -1332,6 +1332,95 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
     }
 
+    /// A child run that followed the app's pending UI edit must keep that pending overlay when the
+    /// parent app is busy and the run falls back to reloading disk, without relaxing the
+    /// busy-parent consent check.
+    #[test]
+    fn child_run_preserves_pending_ui_edits_on_busy_parent_disk_reload() {
+        use std::path::PathBuf;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::isolated(dir.path());
+        s.settings.deep_mode = true;
+        s.settings.engines.only_configured = true;
+        s.settings.ask_before_running = false;
+        s.settings.engines.tools.chromium = Some(PathBuf::from("/nowhere/chromium-a"));
+        s.settings.save_to(&s.settings_path()).unwrap();
+        s.refresh_settings_stamp();
+        let path = s.settings_path();
+        fn needs_consent(_: &mut Ctx<'_>, _: Value) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::Value(serde_json::json!({"ok": true})))
+        }
+        let consent_tool = ToolSpec {
+            id: "test_needs_consent",
+            title: "Consent check",
+            summary: "Test tool requiring consent.",
+            beginner: "Test tool.",
+            toolset: Toolset::Core,
+            effects: Effects::EXECUTES_FOREIGN_CODE,
+            requires: Requires::Nothing,
+            input_schema: tool::empty_schema,
+            run: needs_consent,
+        };
+        let app = Engine::shared(s, vec![consent_tool]);
+
+        // User selects Chromium B in the UI, pending before the debounced save lands.
+        {
+            let mut app_s = app.session();
+            let base = app_s.settings.clone();
+            let mut edited = base.clone();
+            edited.engines.tools.chromium = Some(PathBuf::from("/nowhere/chromium-b"));
+            app_s.record_ui_edits(&base, &edited);
+        }
+
+        // Child run follows the app, observing Chromium B and its pending overlay.
+        let run = app.for_a_run(|| Session::isolated(dir.path()));
+        assert_eq!(run.session().settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/chromium-b")));
+
+        // Another process changes only the theme on disk (disk still has Chromium A).
+        let mut mcp_session = Session::isolated(dir.path());
+        mcp_session.settings = Settings::load_from(&path);
+        mcp_session.refresh_settings_stamp();
+        Engine::new(mcp_session).call("settings_set", serde_json::json!({"key": "theme", "value": "studio"}), CallOptions::new(Caller::Mcp)).unwrap();
+
+        // While the parent app is busy, the run falls back to reloading disk: it picks up the new
+        // theme while re-applying its last observed pending overlay (Chromium B).
+        let busy_app = app.session();
+        run.reload_settings_if_changed();
+        {
+            let run_s = run.session();
+            assert_eq!(run_s.settings.theme, "studio");
+            assert_eq!(run_s.settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/chromium-b")));
+        }
+        // The busy-parent consent check is unchanged: a consent-gated tool without explicit
+        // consent is still refused while the parent app session cannot be inspected.
+        let consent_err = run.call("test_needs_consent", Value::Null, CallOptions::new(Caller::Agent)).unwrap_err();
+        assert_eq!(consent_err.code, ErrorCode::ConsentRequired);
+        // With consent granted, the tool sees Chromium B, not the reverted Chromium A.
+        let browser_err = run
+            .call("web_site_open", serde_json::json!({"url": "https://example.com"}), CallOptions::new(Caller::Ui).with_consent(Consent::Granted))
+            .unwrap_err();
+        assert_eq!(browser_err.code, ErrorCode::EngineMissing);
+        assert!(browser_err.message.contains("chromium-b"), "{}", browser_err.message);
+        assert!(!browser_err.message.contains("chromium-a"), "{}", browser_err.message);
+        drop(busy_app);
+
+        // Once the app saves and clears its pending edits, following the app clears the run's
+        // copied overlay too so later external changes to Chromium are no longer overridden.
+        app.session().save_pending_ui_settings().unwrap();
+        run.reload_settings_if_changed();
+        let mut mcp_session = Session::isolated(dir.path());
+        mcp_session.settings = Settings::load_from(&path);
+        mcp_session.refresh_settings_stamp();
+        Engine::new(mcp_session)
+            .call("settings_set", serde_json::json!({"key": "engines.tools.chromium", "value": "/nowhere/chromium-c"}), CallOptions::new(Caller::Mcp))
+            .unwrap();
+        let busy_app_again = app.session();
+        run.reload_settings_if_changed();
+        assert_eq!(run.session().settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/chromium-c")));
+        drop(busy_app_again);
+    }
+
     #[test]
     fn every_engine_a_tool_needs_is_in_the_engine_table() {
         let e = Engine::new(crate::testing::session());

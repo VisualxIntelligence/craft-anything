@@ -65,9 +65,7 @@ pub(crate) fn save_agent_selection(
     entry.options = options;
     next.ai = config.to_table()?;
     next.save_to(path)?;
-    session.drop_site_browser_if_chromium_changed(&next);
-    session.settings = next;
-    session.refresh_settings_stamp();
+    session.publish_saved_settings(next);
     Ok(true)
 }
 
@@ -606,5 +604,49 @@ mod tests {
         assert!(save_agent_selection(&mut session, &path, &ctx_next, opts_new).unwrap());
         assert!(session.ext.get::<SiteBrowser>().is_none(), "changed chromium on disk drops the cached browser");
         assert_eq!(session.settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/new-chromium")));
+    }
+
+    #[test]
+    fn save_agent_selection_keeps_pending_ui_edits_and_runtime_flags_active_in_memory() {
+        let mut session = craft_anything_engine::testing::session();
+        let path = session.settings_path();
+        let mut backend = entry("OpenCode", BackendKind::AgentCli);
+        backend.config.model = "opencode".into();
+        backend.options.cli_model = Some("test/old".into());
+        let mut cfg = AiConfig::default();
+        cfg.upsert(backend.clone());
+        session.settings.ai = cfg.to_table().unwrap();
+        session.settings.language = "en".into();
+        session.settings.engines.only_configured = true;
+        session.settings.save_to(&path).unwrap();
+        session.refresh_settings_stamp();
+
+        // Pending UI edit changes language to "fr" in memory, not yet written to disk.
+        let base = session.settings.clone();
+        let mut edited = base.clone();
+        edited.language = "fr".into();
+        session.record_ui_edits(&base, &edited);
+        assert_eq!(session.settings.language, "fr");
+
+        // Saving a model selection writes based on disk ("en"), but publishes into the session with
+        // pending UI edits ("fr") and runtime-only flags (`only_configured`) preserved.
+        let ctx = crate::ModelContext { backend, directory: None };
+        let opts = BackendOptions { cli_model: Some("test/new".into()), ..Default::default() };
+        assert!(save_agent_selection(&mut session, &path, &ctx, opts).unwrap());
+
+        assert_eq!(session.settings.language, "fr", "pending UI edit stays active immediately after model save");
+        assert!(session.settings.engines.only_configured, "runtime-only flag stays active after model save");
+        assert_eq!(AiConfig::from_table(&session.settings.ai).unwrap().get("OpenCode").unwrap().options.cli_model.as_deref(), Some("test/new"));
+
+        // Disk write stayed based on the disk snapshot ("en") plus the new model selection.
+        let on_disk = craft_anything_engine::Settings::load_from(&path);
+        assert_eq!(on_disk.language, "en");
+        assert_eq!(AiConfig::from_table(&on_disk.ai).unwrap().get("OpenCode").unwrap().options.cli_model.as_deref(), Some("test/new"));
+
+        // Flushing the pending UI edit merges both onto disk.
+        session.save_pending_ui_settings().unwrap();
+        let merged = craft_anything_engine::Settings::load_from(&path);
+        assert_eq!(merged.language, "fr");
+        assert_eq!(AiConfig::from_table(&merged.ai).unwrap().get("OpenCode").unwrap().options.cli_model.as_deref(), Some("test/new"));
     }
 }

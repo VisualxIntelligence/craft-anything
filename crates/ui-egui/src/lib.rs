@@ -681,6 +681,9 @@ pub struct CraftApp {
     /// Distinguish repeated error occurrences without changing the persisted toast representation.
     pub(crate) toast_error_revision: u64,
     settings_dirty: bool,
+    /// True while UI settings edits have not yet been successfully saved to disk, even if
+    /// `settings_dirty`, `save_due`, and `saving` are all clear after a failed debounced save.
+    settings_unsaved: bool,
     /// Baseline snapshot `self.settings` was last synced or flushed against, so diffing finds only
     /// fields the UI actually edited and never treats a concurrent external reload as a UI edit.
     settings_base: Settings,
@@ -837,6 +840,7 @@ impl CraftApp {
             text_was_focused: false,
             toast_error_revision: 0,
             settings_dirty: false,
+            settings_unsaved: false,
             settings_base,
             seen_settings_rev,
             save_due: None,
@@ -1024,6 +1028,7 @@ impl CraftApp {
     /// Mark settings changed: they are pushed into the session and saved on a worker.
     pub fn settings_changed(&mut self) {
         self.settings_dirty = true;
+        self.settings_unsaved = true;
     }
 
     /// Set app zoom from a Settings control or keyboard shortcut, not from the native device scale.
@@ -2049,6 +2054,9 @@ impl CraftApp {
         if self.saving == Some(job) {
             self.saving = None;
             self.view_dirty = true;
+            if done.result.is_ok() && !self.settings_dirty && self.save_due.is_none() {
+                self.settings_unsaved = false;
+            }
         }
         if self.creating == Some(job) {
             self.creating = None;
@@ -2887,24 +2895,32 @@ impl eframe::App for CraftApp {
         }
         craft_anything_engine::tools::deep::stop_analyses(std::time::Duration::from_secs(12));
         // A change not written yet (or one being written as the window closed) is written now.
-        if self.persist && (self.settings_dirty || self.save_due.is_some() || self.saving.is_some()) {
+        if self.persist && (self.settings_dirty || self.settings_unsaved || self.save_due.is_some() || self.saving.is_some()) {
             let engine = self.engine.clone();
             match engine.try_session() {
                 Some(mut session) => {
                     session.label("Save settings on exit");
                     self.push_ui_settings(&mut session);
                     let path = session.settings_path();
-                    match session.save_pending_ui_settings() {
+                    match session.save_pending_ui_settings_for_exit() {
                         Ok(()) => {
                             self.adopt_settings(session.settings.clone());
                             self.seen_settings_rev = session.settings_rev();
+                            self.settings_unsaved = false;
+                            self.save_due = None;
                             // This full save supersedes any deferred edits left by a failed recovery.
                             if let Err(e) = Settings::discard_pending(&path) {
                                 log::error!("Couldn't discard superseded settings on exit: {}", e.message);
                             }
                         }
-                        Err(e) => {
+                        Err((e, merged)) => {
                             log::error!("Couldn't save settings on exit: {}", e.message);
+                            if e.code != craft_anything_engine::evidence::ErrorCode::BadSettings {
+                                let deferred = merged.as_deref().unwrap_or(&session.settings);
+                                if let Err(defer_err) = deferred.defer_save_to(&path) {
+                                    log::error!("Couldn't keep pending settings on exit: {}", defer_err.message);
+                                }
+                            }
                         }
                     }
                 }

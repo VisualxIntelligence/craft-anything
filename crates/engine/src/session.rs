@@ -181,6 +181,7 @@ impl Session {
             self.settings.clone_from(&app.settings);
             self.settings_rev = self.settings_rev.wrapping_add(1);
         }
+        self.pending_ui_edits.clone_from(&app.pending_ui_edits);
         self.settings_stamp = app.settings_stamp;
         self.followed_app_settings_rev = Some(app.settings_rev);
         self.unsynced_app_base = None;
@@ -292,20 +293,41 @@ impl Session {
         }
     }
 
+    /// Publish a settings snapshot that was just written to disk into `self.settings`, preserving
+    /// runtime-only flags and re-applying any pending UI edits so consumers never observe a
+    /// reverted pending value. Drops a cached browser if the effective `chromium` path changed,
+    /// clears `settings_stamp`, and bumps `settings_rev`.
+    pub fn publish_saved_settings(&mut self, next: Settings) {
+        let next = self.with_runtime_flags(next);
+        let next = self.with_pending_ui_edits(next);
+        self.drop_site_browser_if_chromium_changed(&next);
+        self.settings = next;
+        self.refresh_settings_stamp();
+    }
+
     /// Save pending UI edits by re-reading the latest `config.toml` from disk, applying only the
     /// pending UI-edited fields on top (so external changes to other fields survive, and the user's
     /// pending UI edit wins when both sides changed the same field), writing the merged result, and
     /// clearing the pending record. A malformed, unreadable, or newer-version file is never
     /// overwritten.
     pub fn save_pending_ui_settings(&mut self) -> Result<(), ToolError> {
+        self.save_pending_ui_settings_for_exit().map_err(|(e, _)| e)
+    }
+
+    /// Like [`Session::save_pending_ui_settings`], but also returns the merged snapshot when the
+    /// disk read and merge succeeded and only writing `config.toml` failed, so shutdown can
+    /// durably defer the merged settings on recoverable I/O errors without losing external edits.
+    pub fn save_pending_ui_settings_for_exit(&mut self) -> Result<(), (ToolError, Option<Box<Settings>>)> {
         if self.pending_ui_edits.is_empty() {
             return Ok(());
         }
         let path = self.settings_path();
-        let disk = crate::settings::read_for_merge_save(&path, &self.settings)?;
+        let disk = crate::settings::read_for_merge_save(&path, &self.settings).map_err(|e| (e, None))?;
         let disk = self.with_runtime_flags(disk);
-        let merged = self.pending_ui_edits.apply_to(&disk)?;
-        merged.save_to(&path)?;
+        let merged = self.pending_ui_edits.apply_to(&disk).map_err(|e| (e, None))?;
+        if let Err(e) = merged.save_to(&path) {
+            return Err((e, Some(Box::new(merged))));
+        }
         self.drop_site_browser_if_chromium_changed(&merged);
         self.settings = merged;
         self.pending_ui_edits.clear();

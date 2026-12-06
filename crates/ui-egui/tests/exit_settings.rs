@@ -391,3 +391,141 @@ fn pending_ui_edit_wins_over_external_change_to_same_field() {
     assert_eq!(engine.session().settings.language, "fr");
     assert_eq!(app.settings.language, "fr");
 }
+
+/// After a debounced merge-save fails (e.g. because `config.toml` was temporarily malformed), the
+/// app keeps tracking unsaved edits so repairing the file and closing without another UI edit
+/// still persists the pending edits on exit.
+#[test]
+fn exit_save_persists_pending_edits_after_failed_debounced_save_and_repair() {
+    const CHILD: &str = "CRAFT_ANYTHING_EXIT_AFTER_FAILED_SAVE_TEST";
+    let Some(dir) = std::env::var_os(CHILD) else {
+        let dir = tempfile::tempdir().unwrap();
+        Process::new(std::env::current_exe().unwrap())
+            .args(["--exact", "exit_save_persists_pending_edits_after_failed_debounced_save_and_repair", "--nocapture"])
+            .env(CHILD, dir.path())
+            .env("CRAFT_ANYTHING_CONFIG_DIR", dir.path())
+            .timeout(Duration::from_secs(30))
+            .run_checked()
+            .unwrap();
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let path = Settings::path();
+    assert_eq!(path, dir.join("config.toml"));
+    let mut s = Session::isolated(&dir);
+    s.settings.engines.only_configured = true;
+    s.settings.language = "en".into();
+    s.settings.save_to(&path).unwrap();
+    s.refresh_settings_stamp();
+    let engine = Engine::shared(s, Vec::new());
+    let hub = Arc::new(AiHub::with_stores(engine.clone(), path.clone(), KeyStore::file_only(dir.join("keys.toml"))));
+    let mut app = CraftApp::new(engine.clone(), hub);
+    app.headless = true;
+    let ctx = eframe::egui::Context::default();
+
+    app.settings.language = "fr".into();
+    app.settings_changed();
+    app.tick(&ctx);
+
+    // Break config.toml during the debounce window so the merge-save fails.
+    std::fs::write(&path, b"not valid toml = = = [broken").unwrap();
+    assert!(wait_for_debounced_save(&mut app, &ctx).is_err());
+
+    // Repair config.toml externally and close the app without making another UI edit.
+    let repaired = Settings { language: "en".into(), theme: "studio".into(), ..Settings::default() };
+    repaired.save_to(&path).unwrap();
+
+    app.on_exit();
+
+    let saved = Settings::load();
+    assert_eq!(saved.language, "fr", "pending UI edit must persist on exit after repairing config.toml");
+    assert_eq!(saved.theme, "studio", "unrelated fields from repaired config.toml are preserved");
+}
+
+/// On a recoverable I/O error at exit (e.g. a valid `config.toml` temporarily held by another
+/// program), pending edits are durably deferred to `config.pending.toml` for startup recovery;
+/// malformed or newer-version files still refuse writes and sidecars.
+#[test]
+fn exit_save_defers_on_recoverable_io_error_and_refuses_newer_version() {
+    const CHILD: &str = "CRAFT_ANYTHING_EXIT_DEFER_IO_TEST";
+    let Some(dir) = std::env::var_os(CHILD) else {
+        let dir = tempfile::tempdir().unwrap();
+        Process::new(std::env::current_exe().unwrap())
+            .args(["--exact", "exit_save_defers_on_recoverable_io_error_and_refuses_newer_version", "--nocapture"])
+            .env(CHILD, dir.path())
+            .env("CRAFT_ANYTHING_CONFIG_DIR", dir.path())
+            .timeout(Duration::from_secs(30))
+            .run_checked()
+            .unwrap();
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let path = Settings::path();
+    let pending_path = path.with_extension("pending.toml");
+    assert_eq!(path, dir.join("config.toml"));
+
+    // Part 1: newer-version config.toml on disk refuses writes and sidecars on exit.
+    let mut s = Session::isolated(&dir);
+    s.settings.engines.only_configured = true;
+    s.settings.save_to(&path).unwrap();
+    s.refresh_settings_stamp();
+    let engine = Engine::shared(s, Vec::new());
+    let hub = Arc::new(AiHub::with_stores(engine.clone(), path.clone(), KeyStore::file_only(dir.join("keys.toml"))));
+    let mut app = CraftApp::new(engine.clone(), hub);
+    app.headless = true;
+    let newer = "version = 99\nlanguage = \"ja\"\nfuture_flag = true\n";
+    std::fs::write(&path, newer).unwrap();
+    app.settings.language = "fr".into();
+    app.settings_changed();
+    app.on_exit();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+    assert!(!pending_path.exists(), "newer-version config.toml must not get a deferred sidecar");
+
+    // Part 2: recoverable I/O error on a valid config.toml defers durably for startup recovery.
+    let initial = Settings { language: "en".into(), theme: "system".into(), ..Settings::default() };
+    initial.save_to(&path).unwrap();
+    let mut s2 = Session::isolated(&dir);
+    s2.settings = Settings::load_from(&path);
+    s2.settings.engines.only_configured = true;
+    s2.refresh_settings_stamp();
+    let engine2 = Engine::shared(s2, Vec::new());
+    let hub2 = Arc::new(AiHub::with_stores(engine2.clone(), path.clone(), KeyStore::file_only(dir.join("keys.toml"))));
+    let mut app2 = CraftApp::new(engine2, hub2);
+    app2.headless = true;
+
+    // External writer updates theme on disk while UI edits language.
+    let mut external = Settings::load_from(&path);
+    external.theme = "studio".into();
+    external.save_to(&path).unwrap();
+    app2.settings.language = "fr".into();
+    app2.settings_changed();
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Readable (`FILE_SHARE_READ`) so merge-read succeeds, but replacing `config.toml` fails.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        app2.on_exit();
+        assert!(pending_path.exists(), "recoverable replace error at exit must write pending sidecar");
+        drop(held);
+        let recovered = Settings::load();
+        assert_eq!(recovered.language, "fr");
+        assert_eq!(recovered.theme, "studio", "external disk edit survives merged deferral");
+        assert!(!pending_path.exists());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            return; // Run as root: file remains readable.
+        }
+        app2.on_exit();
+        assert!(pending_path.exists(), "recoverable I/O error at exit must write pending sidecar");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let recovered = Settings::load();
+        assert_eq!(recovered.language, "fr");
+        assert!(!pending_path.exists());
+    }
+}
