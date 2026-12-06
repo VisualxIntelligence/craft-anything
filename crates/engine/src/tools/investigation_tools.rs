@@ -249,7 +249,11 @@ pub(crate) fn refresh(session: &mut Session) {
     {
         return;
     }
-    cache(session, serde_json::from_slice(&bytes).unwrap_or_default());
+    let state = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        log::warn!("investigation state in {} is unreadable, starting empty: {e}", loaded.0.display());
+        Investigation::default()
+    });
+    cache(session, state);
     if let Some(slot) = session.ext.get::<Slot>() {
         slot.lock().unwrap_or_else(PoisonError::into_inner).loaded = Some(loaded);
     }
@@ -262,7 +266,20 @@ fn dir(session: &Session) -> Option<PathBuf> {
 /// The current investigation state (from the project when one is open, else the session).
 pub fn load(session: &Session) -> Investigation {
     if let Some(d) = dir(session) {
-        return std::fs::read(d.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let path = d.join("state.json");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("couldn't read investigation state {}: {e}", path.display());
+                }
+                return Investigation::default();
+            }
+        };
+        return serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            log::warn!("investigation state {} is unreadable, starting empty: {e}", path.display());
+            Investigation::default()
+        });
     }
     cached(session)
 }
