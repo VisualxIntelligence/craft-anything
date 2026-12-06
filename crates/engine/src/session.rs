@@ -111,8 +111,9 @@ pub struct Session {
     /// `(mtime, len)` of this session's `config.toml` when last loaded or saved; `None` when no
     /// file existed yet.
     settings_stamp: Option<crate::settings::SettingsStamp>,
-    /// Monotonic counter incremented when settings are saved through this session or reloaded from
-    /// disk, so parent engines and the UI can tell when `settings` changed.
+    /// Monotonic counter incremented when settings are saved through this session, reloaded from
+    /// disk, or taken on from the app session via [`Session::follow`], so parent engines, check
+    /// rounds and the UI can tell when `settings` changed.
     settings_rev: u64,
     /// Parent app session's `settings_rev` when this run session last synced with it (via
     /// [`Session::follow`]) or applied its own saved settings back to it.
@@ -128,9 +129,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// Start a session with caller-supplied `settings`. Leaves `settings_stamp` unknown (`None`)
+    /// because `settings` was read or constructed before this call, so the first reload checks
+    /// `config.toml` instead of pairing older settings with a newer file's stamp.
     pub fn new(settings: Settings) -> Self {
-        let settings_stamp = crate::settings::file_stamp(&crate::settings::Settings::path());
-        Session { settings, settings_stamp, ..Default::default() }
+        Session { settings, settings_stamp: None, ..Default::default() }
     }
 
     /// [`Session::cargo_env`], or this process's environment when none was given.
@@ -173,8 +176,11 @@ impl Session {
     /// would read inside the original for a build recorded as Clean room.
     pub fn follow(&mut self, app: &Session) {
         use craft_anything_engines::assets::AssetProviders;
-        self.drop_site_browser_if_chromium_changed(&app.settings);
-        self.settings.clone_from(&app.settings);
+        if self.settings != app.settings {
+            self.drop_site_browser_if_chromium_changed(&app.settings);
+            self.settings.clone_from(&app.settings);
+            self.settings_rev = self.settings_rev.wrapping_add(1);
+        }
         self.settings_stamp = app.settings_stamp;
         self.followed_app_settings_rev = Some(app.settings_rev);
         self.unsynced_app_base = None;
@@ -196,8 +202,8 @@ impl Session {
         self.config_dir().join("config.toml")
     }
 
-    /// Revision counter incremented when settings are saved through this session or reloaded from
-    /// disk.
+    /// Revision counter incremented when settings are saved through this session, reloaded from
+    /// disk, or taken on from the app session via [`Session::follow`].
     pub fn settings_rev(&self) -> u64 {
         self.settings_rev
     }
@@ -390,8 +396,10 @@ impl Session {
 
     /// Re-read `config.toml` when it exists and its `(mtime, len)` changed since this session last
     /// loaded or saved it. Strict on errors: an unreadable or malformed file leaves the current
-    /// settings and the file untouched. Keeps runtime-only fields (`engines.only_configured`,
-    /// `not_loaded`, `deep_for_run`) and drops a cached `SiteBrowser` if `chromium` changed.
+    /// settings and the file untouched, while caching the new stamp so the same broken file is not
+    /// re-read and re-logged on every call until it changes again. Keeps runtime-only fields
+    /// (`engines.only_configured`, `not_loaded`, `deep_for_run`) and drops a cached `SiteBrowser`
+    /// if `chromium` changed.
     pub fn reload_settings_if_changed(&mut self) -> bool {
         if self.settings.not_loaded.is_some() {
             return false;
@@ -407,6 +415,11 @@ impl Session {
             Ok(text) => text,
             Err(e) => {
                 log::warn!("couldn't reload {}: {e}", path.display());
+                // Content that isn't text stays broken until the file changes; any other read error
+                // (a sharing violation, a virus scanner's lock) may pass, so it is tried again.
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    self.settings_stamp = Some(stamp);
+                }
                 return false;
             }
         };
@@ -414,6 +427,7 @@ impl Session {
             Ok(settings) => settings,
             Err(e) => {
                 log::warn!("couldn't reload {}: {e}", path.display());
+                self.settings_stamp = Some(stamp);
                 return false;
             }
         };
@@ -1117,6 +1131,65 @@ mod tests {
         assert_eq!(session.settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/saved-cccc")));
         assert!(session.settings.engines.only_configured);
         assert_eq!(session.settings_rev(), rev_after_save, "re-reading identical saved settings does not spuriously bump settings_rev");
+        assert!(!session.reload_settings_if_changed());
+    }
+
+    /// `Session::new` starts with an unknown `settings_stamp` (`None`) so caller-supplied settings
+    /// are never paired with a newer file's stamp.
+    #[test]
+    fn new_starts_with_unknown_settings_stamp() {
+        let session = Session::new(Settings::default());
+        assert!(session.settings_stamp().is_none());
+    }
+
+    /// On a parse or read error, `reload_settings_if_changed` keeps the old settings and caches
+    /// the broken file's stamp so subsequent calls do not re-read and re-log it until the file
+    /// changes again, at which point a valid rewrite is picked up.
+    #[test]
+    fn reload_settings_records_stamp_on_read_or_parse_error_and_reloads_when_fixed() {
+        use std::path::PathBuf;
+
+        let dir = crate::testing::temp_dir();
+        let mut session = Session::isolated(&dir);
+        let path = session.settings_path();
+        session.settings.engines.tools.chromium = Some(PathBuf::from("/nowhere/initial-chromium"));
+        session.settings.save_to(&path).unwrap();
+        session.refresh_settings_stamp();
+        assert!(session.reload_settings_if_changed());
+        let rev_before = session.settings_rev();
+
+        // Parse error: malformed TOML keeps old settings and caches the broken file's stamp.
+        std::fs::write(&path, b"not valid toml = = = [broken").unwrap();
+        let malformed_stamp = crate::settings::file_stamp(&path).unwrap();
+        assert!(!session.reload_settings_if_changed());
+        assert_eq!(session.settings_stamp(), Some(malformed_stamp), "malformed file stamp is cached");
+        assert_eq!(session.settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/initial-chromium")));
+        assert_eq!(session.settings_rev(), rev_before);
+        // Repeated calls with the same broken file short-circuit without changing state.
+        assert!(!session.reload_settings_if_changed());
+        assert_eq!(session.settings_stamp(), Some(malformed_stamp));
+
+        // Read error (invalid UTF-8, different byte length -> new stamp): also keeps old settings and caches stamp.
+        std::fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
+        let non_utf8_stamp = crate::settings::file_stamp(&path).unwrap();
+        assert_ne!(non_utf8_stamp, malformed_stamp);
+        assert!(!session.reload_settings_if_changed());
+        assert_eq!(session.settings_stamp(), Some(non_utf8_stamp), "unreadable file stamp is cached");
+        assert_eq!(session.settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/initial-chromium")));
+        assert_eq!(session.settings_rev(), rev_before);
+        assert!(!session.reload_settings_if_changed());
+        assert_eq!(session.settings_stamp(), Some(non_utf8_stamp));
+
+        // A later valid write (new stamp) is read and applied.
+        let mut fixed = Settings::default();
+        fixed.engines.tools.chromium = Some(PathBuf::from("/nowhere/fixed-chromium"));
+        fixed.save_to(&path).unwrap();
+        let fixed_stamp = crate::settings::file_stamp(&path).unwrap();
+        assert_ne!(fixed_stamp, non_utf8_stamp);
+        assert!(session.reload_settings_if_changed(), "fixed config.toml with new stamp is reloaded");
+        assert_eq!(session.settings_stamp(), Some(fixed_stamp));
+        assert_eq!(session.settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/fixed-chromium")));
+        assert_eq!(session.settings_rev(), rev_before + 1);
         assert!(!session.reload_settings_if_changed());
     }
 }
