@@ -608,6 +608,16 @@ fn settings_show(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolEr
     Ok(ToolOutput::Value(json!({"path": ctx.session.config_dir().join("config.toml").display().to_string(), "settings": settings})))
 }
 
+/// Serialized `Settings` with every `#[serde(skip_serializing_if = "Option::is_none")]` field set
+/// to `Some(..)`, so schema-declared fields are present even when unset in `settings` while opaque
+/// tables (`ai`) keep only the keys `settings` already has. Any new skip-if-none optional field on
+/// `Settings` (or its nested structs) must be populated here so `with_setting` recognizes it.
+fn settings_schema_probe(settings: &Settings) -> Result<Value, ToolError> {
+    let mut probe = settings.clone();
+    probe.ui_scale = Some(1.0);
+    serde_json::to_value(&probe).map_err(|e| ToolError::internal(e.to_string()))
+}
+
 /// `settings` with `key` (dotted) set to `value`, checked by reading the result back as
 /// settings. Only keys that exist can be set; `version` belongs to the file format.
 pub fn with_setting(settings: &Settings, key: &str, value: Value) -> Result<Settings, ToolError> {
@@ -617,26 +627,24 @@ pub fn with_setting(settings: &Settings, key: &str, value: Value) -> Result<Sett
     }
     let mut doc = serde_json::to_value(settings).map_err(|e| ToolError::internal(e.to_string()))?;
     let mut pointer = String::new();
-    let mut parent_pointer = String::new();
-    let mut missing_keys: Option<Vec<String>> = None;
+    let mut insert_in: Option<String> = None;
     for (i, part) in parts.iter().enumerate() {
         let Some(obj) = doc.pointer(&pointer).and_then(Value::as_object) else {
             return Err(ToolError::invalid(format!("{} has no settings inside it.", parts.get(..i).unwrap_or_default().join("."))));
         };
-        let is_last = i + 1 == parts.len();
+        let next_pointer = format!("{pointer}/{}", part.replace('~', "~0").replace('/', "~1"));
         if !obj.contains_key(*part) {
-            let mut keys: Vec<String> = obj.keys().cloned().collect();
-            keys.sort_unstable();
-            if !is_last {
+            let is_last = i + 1 == parts.len();
+            if !is_last || settings_schema_probe(settings)?.pointer(&next_pointer).is_none() {
+                let mut keys: Vec<String> = obj.keys().cloned().collect();
+                keys.sort_unstable();
                 return Err(ToolError::invalid(format!("There's no setting {key:?}.")).with_remediation(format!("Keys here: {}.", keys.join(", "))));
             }
-            parent_pointer.clone_from(&pointer);
-            missing_keys = Some(keys);
+            insert_in = Some(pointer);
         }
-        pointer.push('/');
-        pointer.push_str(&part.replace('~', "~0").replace('/', "~1"));
+        pointer = next_pointer;
     }
-    if missing_keys.is_some() {
+    if let Some(parent_pointer) = insert_in {
         if let Some((last, _)) = parts.split_last()
             && let Some(parent) = doc.pointer_mut(&parent_pointer).and_then(Value::as_object_mut)
         {
@@ -647,12 +655,6 @@ pub fn with_setting(settings: &Settings, key: &str, value: Value) -> Result<Sett
     }
     let mut next: Settings = serde_json::from_value(doc)
         .map_err(|e| ToolError::invalid(format!("That value doesn't fit {key}: {e}")).with_remediation("Check the type in settings_show."))?;
-    if let Some(keys) = missing_keys {
-        let round_trip = serde_json::to_value(&next).map_err(|e| ToolError::internal(e.to_string()))?;
-        if round_trip.pointer(&pointer).is_none() {
-            return Err(ToolError::invalid(format!("There's no setting {key:?}.")).with_remediation(format!("Keys here: {}.", keys.join(", "))));
-        }
-    }
     // Not part of the saved settings, so the round trip above drops them: keep this session's.
     next.engines.only_configured = settings.engines.only_configured;
     next.not_loaded.clone_from(&settings.not_loaded);
@@ -694,11 +696,27 @@ mod tests {
         let s = Settings::default();
         assert_eq!(s.ui_scale, None);
         assert_eq!(with_setting(&s, "ui_scale", json!(1.7)).unwrap().ui_scale, Some(1.7));
+        assert_eq!(with_setting(&s, "ui_scale", json!(null)).unwrap().ui_scale, None);
+        let mut with_zoom = s.clone();
+        with_zoom.ui_scale = Some(1.5);
+        assert_eq!(with_setting(&with_zoom, "ui_scale", json!(null)).unwrap().ui_scale, None);
         let bad_type = with_setting(&s, "ui_scale", json!("big")).unwrap_err();
         assert!(bad_type.message.contains("doesn't fit ui_scale"), "{bad_type:?}");
         let unknown = with_setting(&s, "ui_scael", json!(1.7)).unwrap_err();
         assert!(unknown.message.contains("There's no setting"), "{unknown:?}");
         assert!(unknown.remediation.unwrap_or_default().contains("Keys here:"));
+
+        let opaque_typo = with_setting(&s, "ai.fallback_chian", json!(["Local"])).unwrap_err();
+        assert!(opaque_typo.message.contains("There's no setting"), "{opaque_typo:?}");
+        assert!(opaque_typo.remediation.unwrap_or_default().contains("Keys here:"));
+
+        let mut with_ai = s.clone();
+        with_ai.ai.insert("fallback_chain".into(), toml::Value::Array(vec![toml::Value::String("Local".into())]));
+        let updated = with_setting(&with_ai, "ai.fallback_chain", json!(["Cloud", "Local"])).unwrap();
+        assert_eq!(updated.ai.get("fallback_chain"), Some(&toml::Value::Array(vec![toml::Value::String("Cloud".into()), toml::Value::String("Local".into())])));
+        let ai_typo = with_setting(&with_ai, "ai.fallback_chian", json!(["Local"])).unwrap_err();
+        assert!(ai_typo.message.contains("There's no setting"), "{ai_typo:?}");
+        assert!(ai_typo.remediation.unwrap_or_default().contains("fallback_chain"));
     }
 
     #[test]
