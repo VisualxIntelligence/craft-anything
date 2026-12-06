@@ -110,7 +110,7 @@ Add to a running build	הוספה לבנייה פעילה
 Added	נוסף
 Added {n} picture(s). The builder uses them from your next change.	נוספו {n} תמונות. הבונה ישתמש בהן החל מהשינוי הבא.
 Address to file offset	המרת כתובת להיסט בקובץ
-Adds its decompiler to Deep mode. Craft Anything can download and set it up for you.	מוסיף את הדיקומפיילר שלו למצב עמוק. Craft Anything יכולה להוריד ולהגדיר אותו עבורך.
+Adds its decompiler to Deep mode. Craft Anything can download and set it up for you.	מוסיף את הדיקומפיילר שלו למצב עמוק. Craft Anything יכולה להוריד ולהגדיר אותו אוטומטית.
 Advanced	מתקדם
 After installing one, look for it again.	לאחר התקנת אחד מהם, יש לחפש אותו שוב.
 Agent	סוכן
@@ -361,7 +361,7 @@ Disconnect agent apps	ניתוק אפליקציות סוכן
 Dismiss	סגירה
 Dispatch metadata	מטא-נתוני Dispatch
 Display info	פרטי תצוגה
-Do you have permission?	האם יש לך רשות?
+Do you have permission?	האם קיימת הרשאה?
 Does it talk to the internet?	האם זה מתקשר עם האינטרנט?
 Does it track me?	האם זה עוקב אחריי?
 Don't allow	לא לאפשר
@@ -476,10 +476,10 @@ Get Unity Hub	השג את Unity Hub
 Get a key at {name}	השג מפתח ב-{name}
 Get the Epic Games Launcher	השג את Epic Games Launcher
 Get {name}	השג את {name}
-Getting Ghidra	מוריד את Ghidra
-Getting Godot	מוריד את Godot
-Getting Unity Hub	מוריד את Unity Hub
-Getting the Epic Games Launcher	מוריד את Epic Games Launcher
+Getting Ghidra	הורדת Ghidra
+Getting Godot	הורדת Godot
+Getting Unity Hub	הורדת Unity Hub
+Getting the Epic Games Launcher	הורדת Epic Games Launcher
 Ghidra	Ghidra
 Ghidra folder	תיקיית Ghidra
 Ghidra is ready	Ghidra מוכנה
@@ -590,7 +590,7 @@ Just a question: nothing was changed. Answered by	רק שאלה: שום דבר �
 Just ask	פשוט לשאול
 Just look inside	פשוט להציץ פנימה
 Work on my project	עבודה על הפרויקט שלי
-Work on a project you already have	עבודה על פרויקט שכבר יש לך
+Work on a project you already have	עבודה על פרויקט קיים
 Pick its folder, say what you want, then press Start.	יש לבחור את התיקייה, לתאר את המבוקש, וללחוץ על התחלה.
 Where is your project?	איפה הפרויקט נמצא?
 Choose your project's folder…	בחירת תיקיית הפרויקט…
@@ -667,7 +667,7 @@ Looking for AI on this computer…	חיפוש AI במחשב זה…
 Looking for game engines on this computer…	חיפוש מנועי משחק במחשב זה…
 Looking for the game's files…	חיפוש קובצי המשחק…
 Looking inside needs Deep mode	הצצה פנימה מצריכה מצב Deep
-Looking inside software you own or are allowed to examine is normal and often protected (learning, compatibility, security). Saying why helps you keep to it; it stays on this computer.	הצצה לתוך תוכנה שבבעלותך או שמותר לך לבחון היא שגרתית ולעיתים קרובות מוגנת (למידה, תאימות, אבטחה). ציון הסיבה עוזר לך לעמוד בכך; המידע נשאר במחשב זה.
+Looking inside software you own or are allowed to examine is normal and often protected (learning, compatibility, security). Saying why helps you keep to it; it stays on this computer.	הצצה לתוך תוכנה שבבעלות המשתמש או שמותרת לבחינה היא שגרתית ולעיתים קרובות מוגנת (למידה, תאימות, אבטחה). ציון הסיבה מסייע לשמור על המיקוד; המידע נשאר במחשב זה.
 Looking on this computer…	חיפוש במחשב זה…
 Low	נמוך
 Mach-O structure	מבנה Mach-O
@@ -1096,7 +1096,7 @@ Targets	יעדים
 That folder already has {names}, where Craft Anything keeps its own files. Pick another folder, or move those out first.	בתיקייה זו כבר קיימים {names}, שבהם Craft Anything שומר את הקבצים שלו. יש לבחור תיקייה אחרת, או להעביר אותם החוצה קודם.
 That folder is already a project, so it's open now.	תיקייה זו היא כבר פרויקט, ולכן היא פתוחה כעת.
 The Rust toolchain (rustup.rs).	ערכת הכלים של Rust (rustup.rs).
-The builder answers its own questions and says what it chose ("I decided: …"), so you can change it.	הבונה משיב על השאלות שלו ומציג מה בחר ("החלטתי: …"), כדי שתוכלו לשנות את ההחלטה.
+The builder answers its own questions and says what it chose ("I decided: …"), so you can change it.	הבונה משיב על השאלות שלו ומציג מה בחר ("החלטתי: …"), כדי שניתן יהיה לשנות את ההחלטה.
 The builder makes the game's 3D models and textures from descriptions of original designs, paid from your fal.ai account. Models are low-poly so the game runs fast. A textured model costs {model} and a picture {picture}. Each project has a {budget} budget, and you're asked before it goes over. The key is kept in your system keychain.	הבונה יוצר את מודלי התלת-ממד והטקסטורות של המשחק מתוך תיאורים של עיצובים מקוריים, בתשלום מחשבון ה-fal.ai המחובר. המודלים הם דלי פוליגונים כדי שהמשחק ירוץ מהר. מודל עם טקסטורה עולה {model} ותמונה עולה {picture}. לכל פרויקט יש תקציב של {budget}, ותתבקש הסכמה לפני חריגה ממנו. המפתח נשמר בצרור המפתחות של המערכת.
 The builder reads them (code, notes, pictures) and builds the app in a new app folder beside them. Your files stay as they are.	הבונה קורא אותם (קוד, הערות, תמונות) ובונה את האפליקציה בתיקיית אפליקציה חדשה לצדם. הקבצים המקוריים נשארים כפי שהם.
 The builder will decide its questions and tell you what it chose.	הבונה יענה בעצמו על השאלות ויציין מה בחר.
@@ -1104,7 +1104,7 @@ The builder works on these files directly and keeps what works. Craft Anything a
 The builder's questions	השאלות של הבונה
 The builder's questions come to you as cards, and it waits for your answer.	שאלות הבונה יוצגו בכרטיסיות, והוא ימתין לתשובתכם.
 The builder's questions will come to you.	השאלות של הבונה יגיעו אליך.
-The built-in engines still show you everything they find.	המנועים המובנים עדיין מציגים לך כל מה שהם מוצאים.
+The built-in engines still show you everything they find.	המנועים המובנים עדיין מציגים כל מה שנמצא.
 The clipboard can't be read:	לא ניתן לקרוא את לוח העריכה:
 The code	הקוד
 The code format Android apps use.	פורמט הקוד שאפליקציות Android משתמשות בו.
@@ -1244,7 +1244,7 @@ What's in this folder?	מה יש בתיקייה הזו?
 What's inside this archive?	מה יש בתוך הארכיון הזה?
 Whatever Settings → AI builds with.	כל מה שהגדרות → AI בונה איתו.
 When a folder you pick has files	כשבתיקייה שבחרת יש קבצים
-When the builder needs a choice made: show it to you and wait, or let it decide and say what it chose. Each project can choose for itself under its prompt box.	כשהבונה צריך לקבל החלטה: להציג לך אותה ולהמתין, או לתת לו להחליט ולציין מה בחר. כל פרויקט יכול לבחור לעצמו מתחת לתיבת ההנחיה שלו.
+When the builder needs a choice made: show it to you and wait, or let it decide and say what it chose. Each project can choose for itself under its prompt box.	כשהבונה צריך לקבל החלטה: להציג אותה ולהמתין, או לתת לו להחליט ולציין מה בחר. כל פרויקט יכול לבחור לעצמו מתחת לתיבת ההנחיה שלו.
 When you rebuild an app or game, start it once to picture its window and compare the rebuild with it. It runs that program.	בעת בנייה מחדש של אפליקציה או משחק, יש להפעיל אותם פעם אחת כדי לצלם את החלון ולהשוות מולו את הבנייה מחדש. הפעולה מריצה את התוכנית הזו.
 Where am I	איפה אני
 Where is Ghidra installed?	איפה Ghidra מותקן?
@@ -1517,7 +1517,7 @@ Looking for models…	חיפוש מודלים…
 {n} models found	נמצאו {n} מודלים
 1 model found	נמצא מודל 1
 It lists no models yet.	עדיין לא מופיעים בו מודלים.
-Testing… a model that isn't loaded yet can take a minute	בודק… מודל שעדיין אינו טעון עלול לקחת דקה
+Testing… a model that isn't loaded yet can take a minute	בדיקה… מודל שעדיין אינו טעון עלול להימשך דקה
 Answered in {seconds} s	נענה תוך {seconds} שניות
 Answered in {seconds} s: {reply}	נענה תוך {seconds} שניות: {reply}
 Installed: {reply}	מותקן: {reply}
