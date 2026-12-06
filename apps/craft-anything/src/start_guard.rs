@@ -35,9 +35,17 @@ pub fn last_start_failed(dir: &Path) -> bool {
 /// Called right before the window is asked for. Best effort: a folder that can't be written to
 /// only means no fallback.
 pub fn begin(dir: &Path) {
-    let _ = std::fs::create_dir_all(dir);
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        log::warn!("start mark: cannot create {}: {e}", dir.display());
+    }
     // Not truncated: the mark may be locked by a start that is still going.
-    let Ok(mark) = OpenOptions::new().write(true).create(true).truncate(false).open(marker(dir)) else { return };
+    let mark = match OpenOptions::new().write(true).create(true).truncate(false).open(marker(dir)) {
+        Ok(mark) => mark,
+        Err(e) => {
+            log::warn!("start mark: cannot open {}: {e}", marker(dir).display());
+            return;
+        }
+    };
     if mark.try_lock().is_ok() {
         *HELD.lock().unwrap_or_else(PoisonError::into_inner) = Some(mark);
     }
@@ -52,7 +60,11 @@ pub fn release() {
 /// Called once the window is open.
 pub fn opened(dir: &Path) {
     HELD.lock().unwrap_or_else(PoisonError::into_inner).take();
-    let _ = std::fs::remove_file(marker(dir));
+    if let Err(e) = std::fs::remove_file(marker(dir))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("start mark: cannot remove {}: {e}", marker(dir).display());
+    }
 }
 
 #[cfg(test)]
