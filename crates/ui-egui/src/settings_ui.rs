@@ -1114,8 +1114,6 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     ui.add_space(theme::space::XS);
     if tab == crate::detect_tabs::DetectTab::Custom {
         server_form(app, ui);
-        ui.add_space(14.0);
-        add_agent_by_program(app, ui);
         return;
     }
     if !app.detecting {
@@ -1203,6 +1201,9 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
         });
         ui.add_space(theme::space::SM);
     }
+
+    ui.add_space(theme::space::SM);
+    add_agent_by_program(app, ui);
 }
 
 /// What a row of Settings → AI says an AI is: its kind, and for a custom endpoint where it is.

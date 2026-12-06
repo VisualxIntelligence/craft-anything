@@ -1747,7 +1747,7 @@ impl CraftApp {
         self.jobs.spawn(i18n::trf("Connect {name}", &[("name", &craft_anything_ai::cli_agents::display_for(&agent))]), true, move |_| {
             let added = hub.add_agent_program(&agent, &program);
             let name = added.clone().unwrap_or_else(|_| craft_anything_ai::cli_agents::display_for(&agent));
-            Ok(Done::BackendAdded { name, result: added.map(|_| ()), choices })
+            Ok(Done::BackendAdded { name, result: added.map(|_| ()), choices, address: String::new(), submitted_command: None })
         });
     }
 

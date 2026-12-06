@@ -940,7 +940,7 @@ impl AiHub {
             && std::path::Path::new(c).is_dir()
         {
             return Err(ToolError::invalid(format!("{c} is a folder, so it can't be the agent's program. On a Mac an app is a folder."))
-                .with_remediation("Pick the agent's command-line program instead, such as `agy`, or clear the program to use the usual one."));
+                .with_remediation("Pick the agent's command-line program instead, not the app, or clear the program to use the usual one."));
         }
         b.options.command = command.map(str::to_string);
         self.save_config(&cfg)?;
@@ -961,7 +961,7 @@ impl AiHub {
         }
         if std::path::Path::new(program).is_dir() {
             return Err(ToolError::invalid(format!("{program} is a folder, so it can't be the agent's program. On a Mac an app is a folder."))
-                .with_remediation("Pick the agent's command-line program instead, such as `agy`."));
+                .with_remediation("Pick the agent's command-line program instead, not the app."));
         }
         let mut cfg = self.config_to_change()?;
         let base = cli_agents::display_for(agent);
