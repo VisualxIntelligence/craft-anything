@@ -1713,8 +1713,7 @@ fn wait_for_approval(
         Some(a) if a.allow == Some(true) => {
             if a.always
                 && let Some(w) = ws
-            {
-                let _ = w.set_person(|m| match remember {
+                && let Err(e) = w.set_person(|m| match remember {
                     Remember::Action(a) => {
                         if !m.allowed_actions.contains(&a) {
                             m.allowed_actions.push(a);
@@ -1723,7 +1722,9 @@ fn wait_for_approval(
                     Remember::Kind(k) => {
                         m.approvals.insert(k, Approval::Allow);
                     }
-                });
+                })
+            {
+                log::warn!("couldn't remember the approval: {}", e.message);
             }
             Verdict::Yes
         }
