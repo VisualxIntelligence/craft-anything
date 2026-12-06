@@ -559,7 +559,13 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
         input.files.iter().filter(|f| f.path.ends_with("package.json") && (f.path == "package.json" || f.path.ends_with("/package.json"))).collect();
     pkgs.sort_by_key(|f| (in_node_modules(&f.path), f.path.matches('/').count()));
     for f in &pkgs {
-        let Ok(v) = serde_json::from_slice::<Value>(&f.bytes) else { continue };
+        let v = match serde_json::from_slice::<Value>(&f.bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                g.limitations.push(("package.json".into(), format!("{} is not valid JSON: {e}", f.path)));
+                continue;
+            }
+        };
         if in_node_modules(&f.path) {
             if vendor_pkgs.len() < 5000 {
                 vendor_pkgs.push(json!({"name": v.get("name"), "version": v.get("version"), "source": "package-json", "path": f.path}));
