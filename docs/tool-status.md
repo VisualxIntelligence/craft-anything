@@ -54,10 +54,31 @@ Fixed:
 - **Packed strings.** Rust and Go store text back to back without terminators, so two literals
   read as one. Where code points into the middle of a string, a new one now starts there.
 
+## Import arity coverage (2026-12-06, Windows 11)
+
+The built-in lifter names a call's arguments from `disasm::arity` when the callee is an import;
+everything not in that table falls back to "the arguments set in the calling block", which loses
+the ones a function set earlier. The table grows from **117 to 516 rows** here: the rest of the C
+library and POSIX, and the Win32 surface a PE actually imports (memory, process and thread,
+synchronisation, files and search, windows, GDI, input, code pages, console, registry, crypto,
+WinHTTP/Internet, toolhelp).
+
+Measured on `C:\Windows\System32\notepad.exe`, with the same binary decompiled before and after the
+change: of the 38 functions that call a newly covered import, **16 render differently**, all of them
+gaining arguments that were previously dropped —
+`SendMessageW()` → `SendMessageW(rcx, rdx, r8, r9)`, `FreeLibrary()` → `FreeLibrary(rcx)`,
+`LocalAlloc(0x40)` → `LocalAlloc(0x40, rdx)`. Call sites whose arguments were already set in the
+calling block are unchanged, which is what the table is documented to do. The counts were written
+from the documented prototypes; a wrong count here shows up as a wrong call, so
+`win32_c_and_posix_rows` spot-checks the ones with the most arguments (`RegQueryInfoKeyA` 12,
+`WideCharToMultiByte` 8, `FormatMessageW` 7, `CryptEncrypt` 7, `WinHttpQueryHeaders` 6) and
+`no_duplicate_rows` keeps a name from being added twice.
+
 ## Still partial (known gaps)
 
 - `native_function_pseudocode`, `native_function_study`: imports outside the argument-count table
-  (`disasm::arity`) show only the arguments set in the calling block.
+  (`disasm::arity`, 516 rows after the 2026-12-06 round) show only the arguments set in the calling
+  block.
 - `native_strings_browse`: most strings in a PE come from resources; `section` limits the list to one section.
 - `web_page_show` with `launch` but no open website still sees a blank page (by design; open a
   site with `web_site_open` first).
