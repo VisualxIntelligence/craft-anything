@@ -3122,8 +3122,10 @@ fn add_agent_by_program(app: &mut CraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let agents = craft_anything_ai::cli_agents::KNOWN;
     let shown = app.new_agent.as_deref().map_or_else(|| tr("Pick an agent"), craft_anything_ai::cli_agents::display_for);
+    // The prompt takes its own line and wraps: in a narrow Settings dialog a label beside the
+    // picker would push the dialog past the viewport instead of wrapping (#1401 CI).
+    ui.add(egui::Label::new(RichText::new(tr("Not listed? Add an agent by its program")).color(t.text_dim)).wrap());
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(tr("Not listed? Add an agent by its program")).color(t.text_dim));
         egui::ComboBox::from_id_salt("new-agent").icon(widgets::combo_icon).selected_text(shown).width(180.0).show_ui(ui, |ui| {
             for (id, _, name) in agents {
                 ui.selectable_value(&mut app.new_agent, Some(id.to_string()), *name);
