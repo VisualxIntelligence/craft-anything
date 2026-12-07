@@ -1270,6 +1270,82 @@ mod typed_retries {
         }
     }
 
+    #[test]
+    fn the_wait_before_a_builds_retry_is_held_time_of_the_next_request() {
+        wait_before_a_retry(429, "Requests-wait", "Requests-older");
+    }
+
+    #[test]
+    fn a_wait_after_a_busy_server_is_a_coming_retry_that_goes_after_an_older_delay() {
+        wait_before_a_retry(503, "Requests-busy", "Requests-before-busy");
+    }
+
+    /// A build whose request is answered with `status` and then succeeds, beside an older request.
+    fn wait_before_a_retry(status: u16, backend: &'static str, older_backend: &'static str) {
+        let _alone = crate::tests::requests::one_at_a_time();
+        use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
+        use craft_anything_engine::ai_requests::RequestResult;
+        let reply = crate::tests::chat_sse(&[json!({"choices":[{"delta":{"content":"Built"}}]}), json!({"choices":[{"delta":{},"finish_reason":"stop"}]})]);
+        let refusal = json!({"error":{"message":"slow down"}}).to_string();
+        let (url, _) = crate::tests::mock(vec![(status, "application/json\r\nretry-after: 3", refusal), (200, "text/event-stream", reply)]);
+        let mut model = crate::openai::OpenAi::compatible("Stand-in", &url, None, "m");
+        model.backend = Some(backend.into());
+        let slot =
+            ModelSlot { name: backend.into(), model: Box::new(model), local: false, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
+        let mut worker = check_worker(&ws, false);
+        worker.attach(&ws).unwrap();
+        let enabled = std::collections::BTreeSet::from([craft_anything_engine::Toolset::Core]);
+        let mut api = ApiConversation::start_with(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default(), enabled).unwrap();
+        // A request to another backend that has waited longer for its reply.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut other = crate::openai::OpenAi::compatible("Stand-in", &format!("http://{}", silent.local_addr().unwrap()), None, "m");
+        other.backend = Some(older_backend.into());
+        let slot_of = ModelSlot {
+            name: older_backend.into(),
+            model: Box::new(other),
+            local: false,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 100_000,
+            tools: Default::default(),
+        };
+        let mut older =
+            ApiConversation::start_with(Arc::new(EngineHost(worker.engine.clone())), vec![slot_of], LoopConfig::default(), Default::default()).unwrap();
+        older.send("Hello");
+        let both = || crate::tests::requests::in_progress(&[older_backend, backend]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while both().in_progress.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the older request never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pause = Duration::from_millis(30);
+        worker
+            .turn_with_wait(&mut ws, &mut api, "Build the thing", true, None, |_, seconds| {
+                let now = std::time::Instant::now();
+                let shown = both().delay(now).unwrap();
+                if status == 429 {
+                    assert_eq!(shown.backend, backend, "a coming retry after a 429 goes first: {shown:?}");
+                } else {
+                    assert_eq!(shown.backend, older_backend, "another retry doesn't go before an older delay: {shown:?}");
+                }
+                let coming = crate::tests::requests::in_progress(&[backend]).delay(now).unwrap();
+                assert!(matches!(coming.progress, crate::requests::Progress::Retry { refused, .. } if refused == (status == 429)), "{coming:?}");
+                assert!(coming.seconds > 0 && coming.seconds <= seconds, "the time that remains: {coming:?}");
+                std::thread::sleep(pause);
+                Ok(())
+            })
+            .unwrap();
+        assert!(crate::tests::requests::in_progress(&[backend]).in_progress.is_empty(), "the retry is no longer coming");
+        older.stop();
+        let made: Vec<_> = crate::requests::live(std::time::Instant::now()).finished.into_iter().filter(|r| r.backend == backend).collect();
+        let (retried, refused) = (&made[0], &made[1]);
+        let result = if status == 429 { RequestResult::RateLimited } else { RequestResult::Failed };
+        assert_eq!((refused.result, refused.retry_after_secs, refused.held_ms), (result, Some(3), 0), "{refused:?}");
+        assert!(retried.retry && u128::from(retried.held_ms) >= pause.as_millis(), "{retried:?}");
+    }
+
     /// Write an executable stand-in CLI and start a conversation with it.
     #[cfg(unix)]
     fn executable_cli(ws: &Workspace, model: &str, script: &str) -> crate::cli_agents::CliConversation {

@@ -752,6 +752,11 @@ been run live.
 - [x] Say in the feed when a build is waiting for its turn (#668)
       — claimed: justinjohn0306, branch feature/r5.4-say-when-a-request-waits
 - [ ] A tokens-per-minute limit isn't covered by the request pacing (#668)
+- [x] Show the request rate of an API backend and where the time of each request goes: a title bar
+      label, a list of recent requests, records in the project journal and `project_ai_requests_show`.
+      It measures only (`project_ai_requests_show` reads a project's records; tests against
+      stand-in servers, not run live against a provider)
+      — claimed: KenRylo-One, branch `feature/r5.4-request-timing`; implementation: `a8a27e10`, `454160a7`, `9b0bd4fb`
 - [x] Find LM Studio on another port (#73): the port in its settings file (when it is there) and
       the ports 1235-1239 are probed like the usual servers; OpenCode's own `baseURL`s were already
       read (#83)

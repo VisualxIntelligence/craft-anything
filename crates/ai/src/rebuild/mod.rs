@@ -1545,8 +1545,12 @@ impl Worker {
                             seconds
                         }
                     };
+                    let began = Instant::now();
+                    let shown = agent.waiting_to_retry(std::time::Duration::from_secs(seconds), rate_limited);
                     wait_for(&self.stop, seconds)?;
+                    drop(shown);
                     self.stop.check()?;
+                    agent.waited_to_retry(began.elapsed());
                     retry = true;
                 }
                 r => return r,
