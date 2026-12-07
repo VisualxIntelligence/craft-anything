@@ -227,10 +227,11 @@ pub fn detected() -> Vec<Detected> {
 /// A demo workspace with the given fields and no saved session.
 fn workspace(slug: &str, name: &str, request: &str, target: TargetRef, status: Status, age_min: u64) -> Workspace {
     let at = craft_anything_engine::inbox::now_ms().saturating_sub(age_min * 60_000);
-    Workspace {
-        root: PathBuf::from(format!("/demo/Craft Anything/{slug}")),
-        manifest: Manifest {
+    Workspace::for_display(
+        PathBuf::from(format!("/demo/Craft Anything/{slug}")),
+        Manifest {
             version: craft_anything_engine::workspace::MANIFEST_VERSION,
+            generation: None,
             name: name.into(),
             request: request.into(),
             target,
@@ -259,7 +260,7 @@ fn workspace(slug: &str, name: &str, request: &str, target: TargetRef, status: S
             decompiled: false,
             website_language: None,
         },
-    }
+    )
 }
 
 /// A few projects on Home, and an agent app ready to build.
@@ -334,7 +335,7 @@ pub fn fill_project(app: &mut CraftApp) {
         open_questions: vec!["May the original's logo and text be reused, or must they be placeholders?".into()],
         ..Default::default()
     };
-    app.workspace = Some(ws);
+    app.set_workspace(ws);
     app.state.screen = Screen::Project;
 }
 

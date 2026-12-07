@@ -34,3 +34,8 @@ Unicode-3.0. Copyright © 2020-2024 Unicode, Inc. Its complete license and notic
 third-party licence bundle; the source and exact version are recorded in ATTRIBUTION.md.
 
 Builds made with craft-fonts (CRAFT_FONTS_DIR) also embed the fonts listed in ATTRIBUTION.md.
+
+Project lifecycle coordination uses same-file 1.0.6 (Andrew Gallant and contributors),
+unmodified, under Unlicense OR MIT, and getrandom 0.3.4 (The Rand Project Developers),
+unmodified, under MIT OR Apache-2.0. Their complete licence texts ship in the third-party
+licence bundle; exact sources and versions are recorded in ATTRIBUTION.md.

@@ -518,11 +518,24 @@ pub enum AgentEvent {
 /// A chat with the agent about the current session.
 pub trait Conversation: Send {
     fn send(&mut self, text: &str);
+    /// Submit a prompt only once, reporting a local refusal before the adapter owns it.
+    /// Adapters that can refuse locally override this. Event-only callers can keep using
+    /// `send`; ownership-sensitive callers use this result as well as the later turn events.
+    /// A local refusal is returned without queueing an error or turn-complete event.
+    fn try_send(&mut self, text: &str) -> Result<(), ToolError> {
+        self.send(text);
+        Ok(())
+    }
     /// Retry an interrupted turn. Stateless adapters resend `text`; a conversation that keeps
     /// its own history can continue it without appending the user's message again.
     fn retry(&mut self, text: &str) {
         let prompt = if self.session_id().is_some() { failure::CONTINUE_TURN } else { text };
         self.send(prompt);
+    }
+    /// The checked form of `retry`, with the same acceptance boundary as `try_send`.
+    fn try_retry(&mut self, text: &str) -> Result<(), ToolError> {
+        let prompt = if self.session_id().is_some() { failure::CONTINUE_TURN } else { text };
+        self.try_send(prompt)
     }
     /// Why the last turn failed, supplied by its protocol or process boundary. An unknown
     /// failure is never retried automatically. Cleared when the next turn starts.
@@ -1476,16 +1489,23 @@ impl AiHub {
         transcript: Option<PathBuf>,
         deep: bool,
         notes: Option<PathBuf>,
+        project: Option<craft_anything_engine::workspace::ProjectIdentity>,
     ) -> Result<ApiConversation, ToolError> {
         use craft_anything_engine::Toolset;
         let toolsets = if deep { self.engine.registry().toolsets() } else { vec![Toolset::Core, Toolset::Build] };
-        self.start_loop(entry, &toolsets, LoopConfig { beginner, transcript, deep, lean_for_local: true, notes, ..LoopConfig::default() })
+        self.start_loop(entry, &toolsets, LoopConfig { beginner, transcript, project, deep, lean_for_local: true, notes, ..LoopConfig::default() })
     }
 
     /// Start the asset extractor: our agent loop with the Build tools and the game archive tools.
-    pub fn start_extractor(&self, entry: &BackendEntry, beginner: bool, transcript: Option<PathBuf>) -> Result<ApiConversation, ToolError> {
+    pub fn start_extractor(
+        &self,
+        entry: &BackendEntry,
+        beginner: bool,
+        transcript: Option<PathBuf>,
+        project: Option<craft_anything_engine::workspace::ProjectIdentity>,
+    ) -> Result<ApiConversation, ToolError> {
         use craft_anything_engine::Toolset;
-        let cfg = LoopConfig { beginner, transcript, deep: true, ..LoopConfig::default() };
+        let cfg = LoopConfig { beginner, transcript, project, deep: true, ..LoopConfig::default() };
         self.start_loop(entry, &[Toolset::Core, Toolset::Build, Toolset::Formats], cfg)
     }
 

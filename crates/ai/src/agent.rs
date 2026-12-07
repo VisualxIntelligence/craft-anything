@@ -274,6 +274,8 @@ pub struct LoopConfig {
     /// Keep the conversation in this file after every step, and continue it when it's there in
     /// this same mode.
     pub transcript: Option<std::path::PathBuf>,
+    /// The original build project for transcript and note I/O. Ordinary chats have none.
+    pub project: Option<craft_anything_engine::workspace::ProjectIdentity>,
     /// The mode the conversation runs in (`true`: Deep). A kept transcript from the other mode
     /// isn't loaded, since it may carry what a Deep run read. Must be set whenever `transcript`
     /// is `Some`; `Default` is Deep, the safe direction.
@@ -303,6 +305,7 @@ impl Default for LoopConfig {
             beginner: false,
             prices: BTreeMap::new(),
             transcript: None,
+            project: None,
             deep: true,
             context_tokens: 0,
             lean_for_local: false,
@@ -605,7 +608,12 @@ impl AgentLoop {
                     let mut results = self.run_tools(&uses);
                     // Notes the person added meanwhile go with the results, after them (every call
                     // keeps its result first); the build relays them to the feed as read.
-                    if let Some(text) = self.cfg.notes.as_deref().and_then(|dir| crate::rebuild::notes::context(&crate::rebuild::notes::claim(dir))) {
+                    let notes = (|| {
+                        let _project = self.cfg.project.as_ref().map(|project| project.reserve()).transpose().ok()?;
+                        let dir = self.cfg.notes.as_deref()?;
+                        crate::rebuild::notes::context(&crate::rebuild::notes::claim(dir))
+                    })();
+                    if let Some(text) = notes {
                         results.push(Block::Text { text });
                     }
                     self.history.push(Msg { role: Speaker::User, blocks: results });
@@ -676,10 +684,14 @@ impl AgentLoop {
 
     /// Keep the conversation in its transcript file, when it has one.
     fn save_transcript(&self) {
-        if let Some(p) = &self.cfg.transcript
-            && let Err(e) = context::save(p, &self.history, self.cfg.deep)
-        {
-            log::warn!("couldn't keep the conversation in {}: {}", p.display(), e.message);
+        if let Some(p) = &self.cfg.transcript {
+            let saved = (|| {
+                let _project = self.cfg.project.as_ref().map(|project| project.reserve()).transpose()?;
+                context::save(p, &self.history, self.cfg.deep)
+            })();
+            if let Err(e) = saved {
+                log::warn!("couldn't keep the conversation in {}: {}", p.display(), e.message);
+            }
         }
     }
 
@@ -1052,7 +1064,10 @@ impl ApiConversation {
         let waiters: Waiters = Arc::default();
         let failure: Arc<Mutex<Option<TurnFailure>>> = Arc::default();
         // A kept conversation continues where it stopped, in the mode it ran in.
-        let history = cfg.transcript.as_deref().and_then(|p| context::load(p, cfg.deep)).unwrap_or_default();
+        let history = {
+            let _project = cfg.project.as_ref().map(|project| project.reserve()).transpose()?;
+            cfg.transcript.as_deref().and_then(|p| context::load(p, cfg.deep)).unwrap_or_default()
+        };
         let resumed = !history.is_empty();
         let mut agent = AgentLoop {
             host,
@@ -1100,27 +1115,36 @@ impl ApiConversation {
         self.resumed
     }
 
-    fn submit(&mut self, text: Option<String>) {
+    fn submit(&mut self, text: Option<String>) -> Result<(), ToolError> {
         *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.busy.store(true, Ordering::SeqCst);
         if self.to_worker.send(text).is_err() {
             self.busy.store(false, Ordering::SeqCst);
-            self.queued.push(AgentEvent::Error {
-                message: "The assistant isn't running any more.".into(),
-                remediation: Some("Start a new chat.".into()),
-                log: None,
-            });
+            return Err(ToolError::new(ErrorCode::EngineMissing, "The assistant isn't running any more.").with_remediation("Start a new chat."));
         }
+        Ok(())
     }
 }
 
 impl Conversation for ApiConversation {
     fn send(&mut self, text: &str) {
-        self.submit(Some(text.to_string()));
+        if let Err(error) = self.try_send(text) {
+            self.queued.push(AgentEvent::Error { message: error.message, remediation: error.remediation, log: None });
+        }
     }
 
-    fn retry(&mut self, _text: &str) {
-        self.submit(None);
+    fn try_send(&mut self, text: &str) -> Result<(), ToolError> {
+        self.submit(Some(text.to_string()))
+    }
+
+    fn retry(&mut self, text: &str) {
+        if let Err(error) = self.try_retry(text) {
+            self.queued.push(AgentEvent::Error { message: error.message, remediation: error.remediation, log: None });
+        }
+    }
+
+    fn try_retry(&mut self, _text: &str) -> Result<(), ToolError> {
+        self.submit(None)
     }
 
     fn last_failure(&self) -> Option<TurnFailure> {
@@ -1160,6 +1184,24 @@ pub(crate) mod tests {
     use super::*;
     use crate::model::TurnResult;
     use std::collections::VecDeque;
+
+    /// The real submission boundary, with the worker's mailbox controlled by the test.
+    pub(crate) fn mailbox_conversation() -> (ApiConversation, Receiver<Option<String>>, Sender<AgentEvent>) {
+        let (to_worker, requests) = std::sync::mpsc::channel();
+        let (output, events) = std::sync::mpsc::channel();
+        let conversation = ApiConversation {
+            to_worker,
+            events,
+            busy: Arc::default(),
+            stop: Stop::default(),
+            cancel: Arc::new(Mutex::new(CancelToken::default())),
+            waiters: Arc::default(),
+            queued: Vec::new(),
+            resumed: false,
+            failure: Arc::default(),
+        };
+        (conversation, requests, output)
+    }
 
     /// Paths of boolean sub-schemas in `v`.
     fn boolean_subschemas(v: &Value, path: &str, out: &mut Vec<String>) {
@@ -1585,6 +1627,48 @@ pub(crate) mod tests {
         notes::hand_over(&dir, 8, "add a footer", None).unwrap();
         assert_eq!(run(None).len(), 1);
         assert!(!notes::was_read(&dir, 8));
+    }
+
+    #[test]
+    fn an_old_api_loop_keeps_a_replacements_notes_and_transcript_untouched() {
+        use crate::rebuild::notes;
+        use craft_anything_engine::workspace::{TargetRef, Workspace};
+        let directory = tempfile::tempdir().unwrap();
+        let old = Workspace::create_at(directory.path(), "Old", "Old request", TargetRef::None, None).unwrap();
+        let path = old.transcript_path();
+        let dir = notes::notes_dir(&old.inbox_dir());
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let seen: Arc<Mutex<Vec<Vec<Msg>>>> = Arc::default();
+        let turns = VecDeque::from([
+            turn(vec![Block::ToolUse { id: "b1".into(), name: BUILD_COMMAND_TOOL.into(), input: json!({"ok": true}) }], StopReason::ToolUse),
+            turn(vec![Block::Text { text: "old turn ended".into() }], StopReason::EndTurn),
+        ]);
+        let slot = ModelSlot {
+            name: "Fake".into(),
+            model: Box::new(Scripted { turns, seen: seen.clone() }),
+            local: false,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 0,
+            tools: Default::default(),
+        };
+        let mut conversation = ApiConversation::start(
+            host,
+            vec![slot],
+            LoopConfig { transcript: Some(path.clone()), notes: Some(dir.clone()), project: Some(old.identity().unwrap().clone()), ..LoopConfig::default() },
+        )
+        .unwrap();
+        old.delete().unwrap();
+        Workspace::create_at(directory.path(), "Current", "Current request", TargetRef::None, None).unwrap();
+        context::save(&path, &[Msg { role: Speaker::User, blocks: vec![Block::Text { text: "Current project's conversation".into() }] }], true).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        notes::hand_over(&dir, 7, "New project's private follow-up", None).unwrap();
+        conversation.send("Finish the old turn");
+        let events = drain_until_done(&mut conversation, |_, _| {});
+        assert!(events.iter().any(|event| matches!(event, AgentEvent::TextDelta { text } if text == "old turn ended")));
+        assert_eq!(std::fs::read(&path).unwrap(), saved, "the stale loop must not replace a new project's transcript");
+        assert!(!notes::was_read(&dir, 7), "the stale loop must not claim a new project's follow-up");
+        assert!(!seen.lock().unwrap().iter().flatten().any(|message| message.text().contains("New project's private follow-up")));
     }
 
     #[test]

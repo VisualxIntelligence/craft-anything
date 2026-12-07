@@ -8,8 +8,9 @@ use crate::theme::{self, Tokens};
 use crate::{CraftApp, icons, widgets};
 use craft_anything_ai::rebuild::RebuildRun;
 use craft_anything_ai::rebuild::activity::{ActivityLine, LineKind};
+use craft_anything_engine::workspace::ProjectIdentity;
 use egui::{Color32, Id, RichText, Sense, Stroke, Ui, Vec2};
-use std::path::PathBuf;
+use std::time::Instant;
 
 /// The height of one line that doesn't wrap. Rows are exactly this tall, or the scroll area
 /// miscounts them.
@@ -47,10 +48,11 @@ impl Look {
     }
 }
 
-/// A window with a build's activity: the project's folder (which run) and name (its title).
+/// A window with the exact build shown inline, including a retained displaced owner.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PoppedOut {
-    pub root: PathBuf,
+    pub project: ProjectIdentity,
+    pub started: Instant,
     pub name: String,
 }
 
@@ -227,12 +229,12 @@ pub fn windows(app: &mut CraftApp, ctx: &egui::Context) {
     let mut closed = Vec::new();
     let mut open_log = None;
     for (i, w) in app.activity_windows.iter().enumerate() {
-        let Some(run) = app.runs.get(&w.root) else {
+        let Some(run) = app.runs.get_instance_for_project(&w.project, w.started) else {
             closed.push(i);
             continue;
         };
-        let running = app.runs.is_busy(&w.root);
-        let id = Id::new(("activity-window", &w.root));
+        let running = run.is_running();
+        let id = Id::new(("activity-window", w.project.root(), w.started));
         let title = trf("{name}: build activity", &[("name", &w.name)]);
         let builder = egui::ViewportBuilder::default().with_title(&title).with_inner_size([820.0, 560.0]).with_min_inner_size([360.0, 220.0]);
         let (close, log) = ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(id), builder, |ui, class| {
@@ -282,10 +284,12 @@ pub fn windows(app: &mut CraftApp, ctx: &egui::Context) {
     }
 }
 
-/// Open the window for the project at `root`, or leave the open one as it is.
-pub fn pop_out(app: &mut CraftApp, root: PathBuf, name: String) {
-    if !app.activity_windows.iter().any(|w| w.root == root) {
-        app.activity_windows.push(PoppedOut { root, name });
+/// Open the captured project's current run, or leave that instance's window as it is.
+pub fn pop_out(app: &mut CraftApp, project: ProjectIdentity, name: String) {
+    let Some(run) = app.runs.get_for_project(&project) else { return };
+    let started = run.started();
+    if !app.activity_windows.iter().any(|w| w.project == project && w.started == started) {
+        app.activity_windows.push(PoppedOut { project, started, name });
     }
 }
 

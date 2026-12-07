@@ -495,7 +495,7 @@ mod tests {
         let mut session = crate::testing::session();
         session.settings.assets.image_model = Some("flux-schnell".into());
         let e = crate::Engine::new(session);
-        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(InboxDir::new(w.inbox_dir())));
         e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
         e.session().ext.insert(std::sync::Arc::new(providers));
         let out =
@@ -547,7 +547,7 @@ mod tests {
         let mut session = crate::testing::session();
         session.settings.assets.image_model = Some("flux-schnell".into());
         let e = crate::Engine::new(session);
-        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(InboxDir::new(w.inbox_dir())));
         e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
         e.session().ext.insert(std::sync::Arc::new(providers));
         let err = e
@@ -597,7 +597,7 @@ mod tests {
             let mut session = crate::testing::session();
             session.settings.assets.image_model = Some("flux-schnell".into());
             let e = crate::Engine::new(session);
-            e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+            e.session().ext.insert(std::sync::Arc::new(InboxDir::for_project(&w)));
             e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
             e.session().ext.insert(std::sync::Arc::new(providers));
             let err = e.call(call, params, crate::CallOptions::new(crate::Caller::Mcp)).err().unwrap();
@@ -620,7 +620,7 @@ mod tests {
         let mut session = crate::testing::session();
         session.settings.assets.image_model = Some("flux-schnell".into());
         let e = crate::Engine::new(session);
-        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(InboxDir::for_project(&w)));
         e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
         e.session().ext.insert(std::sync::Arc::new(providers));
         let err = e
@@ -629,6 +629,33 @@ mod tests {
             .unwrap();
         assert_eq!(err.code, ErrorCode::TimedOut, "the provider's error is kept: {err:?}");
         assert!(err.message.contains("couldn't be counted against the project's asset budget"), "{err:?}");
+    }
+
+    // Windows retries atomic renames on permission failures, so this real failed-write fixture can take a few seconds.
+    #[test]
+    fn a_successful_generation_reports_an_unrecorded_charge_and_keeps_the_asset() {
+        let (_d, w) = ws();
+        let ledger = w.root.join("assets.json");
+        std::fs::create_dir(&ledger).unwrap();
+        let write_error = crate::project::write_atomic(&ledger, b"[]").unwrap_err();
+        let stand_in = std::sync::Arc::new(StandIn::default());
+        let mut providers = AssetProviders::built_in();
+        providers.register(stand_in.clone());
+        let mut session = crate::testing::session();
+        session.settings.assets.image_model = Some("flux-schnell".into());
+        let engine = crate::Engine::new(session);
+        engine.session().ext.insert(std::sync::Arc::new(InboxDir::for_project(&w)));
+        engine.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
+        engine.session().ext.insert(std::sync::Arc::new(providers));
+
+        let error = engine
+            .call("assets_image_generate", json!({"prompt": "a sky", "save_as": "Assets/sky.png"}), crate::CallOptions::new(crate::Caller::Mcp))
+            .unwrap_err();
+        assert_eq!(error.code, write_error.code, "the ledger write error keeps its original code");
+        assert!(error.message.contains("was not counted against the project's asset budget"), "{error:?}");
+        assert_eq!(std::fs::read(w.app_dir().join("Assets/sky.png")).unwrap(), b"png", "the successful generation is kept");
+        assert_eq!(stand_in.0.lock().unwrap().len(), 1, "a ledger failure must not repeat generation");
+        assert!(w.assets().is_empty() && ledger.is_dir(), "the ledger was not overwritten or charged");
     }
 
     /// A rate limit before any picture is saved keeps the normal retry guidance.
@@ -640,7 +667,7 @@ mod tests {
         let mut session = crate::testing::session();
         session.settings.assets.image_model = Some("flux-schnell".into());
         let e = crate::Engine::new(session);
-        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(InboxDir::new(w.inbox_dir())));
         e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
         e.session().ext.insert(std::sync::Arc::new(providers));
         let err = e
@@ -666,7 +693,7 @@ mod tests {
         let mut session = crate::testing::session();
         session.settings.assets.image_model = Some("flux-schnell".into());
         let e = crate::Engine::new(session);
-        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(InboxDir::new(w.inbox_dir())));
         e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
         e.session().ext.insert(std::sync::Arc::new(providers));
         let err = e
@@ -687,7 +714,7 @@ mod tests {
     fn a_key_for_another_provider_doesnt_pay_this_one() {
         let (_d, w) = ws();
         let e = crate::Engine::new(crate::testing::session());
-        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(InboxDir::new(w.inbox_dir())));
         e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), " ".to_string())].into())));
         let err =
             e.call("assets_image_generate", json!({"prompt": "a crate", "save_as": "crate.png"}), crate::CallOptions::new(crate::Caller::Mcp)).err().unwrap();
@@ -732,7 +759,7 @@ mod tests {
     fn without_a_key_it_says_to_use_simple_shapes() {
         let (_d, w) = ws();
         let e = crate::Engine::new(crate::testing::session());
-        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(InboxDir::new(w.inbox_dir())));
         let err =
             e.call("assets_image_generate", json!({"prompt": "a crate", "save_as": "crate.png"}), crate::CallOptions::new(crate::Caller::Mcp)).err().unwrap();
         assert_eq!(err.code, ErrorCode::BadSettings);
@@ -795,7 +822,7 @@ mod tests {
         session.settings.assets.comfyui.address = address.into();
         session.settings.assets.comfyui.checkpoint = checkpoint.into();
         let e = crate::Engine::new(session);
-        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(InboxDir::new(w.inbox_dir())));
         e
     }
 
@@ -819,7 +846,7 @@ mod tests {
         session.settings.assets.comfyui.address = "http://127.0.0.1:9".into();
         session.settings.assets.comfyui.checkpoint = "a.safetensors".into();
         let e = crate::Engine::new(session);
-        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(InboxDir::new(w.inbox_dir())));
         // The picture model is the default (fal.ai): a ComfyUI address being set is no reason to go on without a key.
         let err =
             e.call("assets_image_generate", json!({"prompt": "a crate", "save_as": "crate.png"}), crate::CallOptions::new(crate::Caller::Mcp)).err().unwrap();
@@ -895,7 +922,7 @@ mod tests {
         let (_d, mut w) = ws();
         w.set_person(|m| m.generate_assets = false).unwrap();
         let e = crate::Engine::new(crate::testing::session());
-        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(InboxDir::new(w.inbox_dir())));
         e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
         let err =
             e.call("assets_image_generate", json!({"prompt": "a crate", "save_as": "crate.png"}), crate::CallOptions::new(crate::Caller::Mcp)).err().unwrap();
@@ -919,13 +946,27 @@ mod tests {
         // Auto mode stops at the budget without asking.
         session.settings.auto_mode = true;
         {
-            let mut ctx = Ctx { tool: "test", session: &mut session, cancel: crate::CancelToken::default(), progress: &|_| {}, caller: crate::Caller::Mcp };
+            let mut ctx = Ctx {
+                tool: "test",
+                session: &mut session,
+                cancel: crate::CancelToken::default(),
+                progress: &|_| {},
+                caller: crate::Caller::Mcp,
+                expected_project: None,
+            };
             assert_eq!(within_budget(&mut ctx, &inbox, &mut w, 0.48).unwrap_err().code, ErrorCode::OverLimit);
             assert!(inbox.pending().is_empty(), "no question in Auto mode");
         }
         // Asking is what Auto mode switches off.
         session.settings.auto_mode = false;
-        let mut ctx = Ctx { tool: "test", session: &mut session, cancel: crate::CancelToken::default(), progress: &|_| {}, caller: crate::Caller::Mcp };
+        let mut ctx = Ctx {
+            tool: "test",
+            session: &mut session,
+            cancel: crate::CancelToken::default(),
+            progress: &|_| {},
+            caller: crate::Caller::Mcp,
+            expected_project: None,
+        };
         // Under the budget: no question.
         within_budget(&mut ctx, &inbox, &mut w, 0.03).unwrap();
         assert!(inbox.pending().is_empty());
