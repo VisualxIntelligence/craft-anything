@@ -26,7 +26,7 @@ fn kind_of(request: &str, target: &TargetRef, stack: &str) -> &'static str {
     KindRegistry::built_in().detect(request, target, stack).unwrap().id()
 }
 fn brief(ws: &Workspace, k: &str, deep: bool, ghidra: bool, editor: Option<&Path>, assets: bool, extra: Option<&str>) -> String {
-    super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra, editor, assets, image_model: None, sees_pictures: true }, extra)
+    super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra, editor, assets, image_model: None, sees_pictures: true, sandboxed: false }, extra)
 }
 fn refine(k: &str, check: &CheckResult) -> String {
     kind(k).refine(check, true)
@@ -802,7 +802,7 @@ fn said_to_look(text: &str) -> Option<&'static str> {
 #[test]
 fn a_builder_that_cant_see_is_never_sent_to_a_picture() {
     let sees_only = |ws: &Workspace, k: &str, deep: bool, assets: bool, sees_pictures: bool| {
-        super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra: false, editor: None, assets, image_model: None, sees_pictures }, None)
+        super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra: false, editor: None, assets, image_model: None, sees_pictures, sandboxed: false }, None)
     };
     let mut checked = 0;
     // Everything a sighted builder is sent, to show the guard's phrases are still what it's told.
@@ -1603,8 +1603,11 @@ fn a_registered_kind_is_chosen_from_its_words_and_brings_its_checks() {
     let ws = Workspace::create(d.path(), "Deck", "Make slides", TargetRef::None).unwrap();
     let checks = kinds.get("slides").unwrap().checks(&ws);
     assert_eq!(checks.iter().map(|c| c.id()).collect::<Vec<_>>(), ["outline"]);
-    let b =
-        super::brief(&SlidesKind, &BriefCx { ws: &ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true }, None);
+    let b = super::brief(
+        &SlidesKind,
+        &BriefCx { ws: &ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true, sandboxed: false },
+        None,
+    );
     assert!(b.contains("What to build: a slide deck."), "{b}");
 }
 
@@ -1792,7 +1795,7 @@ fn other_pages_of_the_same_site_are_picked_from_its_links() {
     // The brief mentions the other pages only when some were captured.
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Shop", "Clone it", TargetRef::Website { url: "https://shop.example.com/".into() }).unwrap();
-    let cx = |ws| BriefCx { ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true };
+    let cx = |ws| BriefCx { ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true, sandboxed: false };
     // #1590: and it always says how to run the site without Craft Anything.
     assert_eq!(kinds::WebsiteKind.brief_sections(&cx(&ws)), [kinds::website::HOW_TO_RUN]);
     std::fs::create_dir_all(ws.capture_dir()).unwrap();
@@ -3922,7 +3925,7 @@ fn a_resumed_game_builder_hears_the_asset_choice_as_it_is_now() {
     let mut ws = Workspace::create(d.path(), "Game", "A snake game", TargetRef::None).unwrap();
     let game = kind("game");
     fn cx(ws: &Workspace, assets: bool) -> BriefCx<'_> {
-        BriefCx { ws, deep: false, ghidra: false, editor: None, assets, image_model: None, sees_pictures: true }
+        BriefCx { ws, deep: false, ghidra: false, editor: None, assets, image_model: None, sees_pictures: true, sandboxed: false }
     }
     assert!(game.follow_up_sections(&cx(&ws, true)).is_empty(), "off and never used: nothing to say");
     // Turned on after the first build, with a key: the follow-up carries the asset note and budget.
@@ -5468,10 +5471,13 @@ fn the_brief_says_signed_in_only_when_the_capture_was() {
 
 #[test]
 fn a_new_build_stops_before_any_turn_when_its_stacks_program_is_missing() {
-    let err = missing_program_stop("Rust + egui (eframe)", |_| false).unwrap_err();
+    let err = missing_program_stop("Rust + egui (eframe)", |_| false, false).unwrap_err();
     assert!(err.message.contains("cargo") && err.remediation.as_deref().is_some_and(|r| r.contains("rustup.rs")), "{err:?}");
-    assert!(missing_program_stop("Rust + egui (eframe)", |p| p == "cargo").is_ok());
-    assert!(missing_program_stop("Python", |_| false).is_ok(), "a stack with no program of its own isn't checked");
+    // In the Flatpak, installing Rust on the computer wouldn't help, so it says what would.
+    let err = missing_program_stop("Rust + egui (eframe)", |_| false, true).unwrap_err();
+    assert!(err.remediation.as_deref().is_some_and(|r| r.contains("Flatpak") && r.contains(".deb") && !r.contains("rustup.rs")), "{err:?}");
+    assert!(missing_program_stop("Rust + egui (eframe)", |p| p == "cargo", true).is_ok());
+    assert!(missing_program_stop("Python", |_| false, false).is_ok(), "a stack with no program of its own isn't checked");
     // Every stack built with Cargo says so, and how to get it.
     for s in stacks::catalogue().iter().filter(|s| s.name.starts_with("Rust") || s.name == "Bevy") {
         assert_eq!(stacks::missing_program(&s.name, |_| false).map(|(p, from)| (p, !from.is_empty())), Some(("cargo", true)), "{}", s.name);
